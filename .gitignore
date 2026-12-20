@@ -1,0 +1,52 @@
+# 测试与临时文件
+/test/
+/test_osu*/
+/test_search_osu/
+/test_speed_osu/
+/test_build/
+/trace_proj/
+/analyzer_cache.tsv
+/analyzer/probe_*.mjs
+/game_filter.txt
+/game_state.txt
+/selected.txt
+/hook_log.txt
+/ui_zoom.txt
+/theme_dbg.txt
+/error.log
+
+# 构建产物
+/osu_filter_sync.exe
+/dist/
+/bin/
+/obj/
+
+# 分析器第三方（获取方式见 README.md「分析器依赖」）
+/analyzer/js/
+/analyzer/node_modules/
+
+# hook 构建产物 / 沙箱 / 实验残留
+/hook/osu_sandbox/
+/hook/hook_run/
+/hook/patcher_libs/
+/hook/harmony_pkg/
+/hook/probe*/
+/hook/*.dll
+/hook/*.exe
+/hook/*.log
+/hook/*.nupkg
+/hook/*.zip
+/hook/decomp_*.cs
+/hook/DummyForm.*
+/hook/TestHook.*
+/hook/sendinput.ps1
+/hook/findmethods.py
+/hook/scan_strings.py
+/hook/oscoll_hook/bin/
+/hook/oscoll_hook/obj/
+
+# 编辑器/系统
+.vs/
+*.user
+Thumbs.db
+.DS_Store
