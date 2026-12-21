@@ -13,6 +13,7 @@ namespace OsuFilterSync
     internal sealed class SpeedOptions
     {
         public double Rate = 1.0;
+        public bool ChangePitch;
         public bool OverrideOdHp;
         public double Od = 8.0;
         public double Hp = 7.0;
@@ -112,6 +113,8 @@ namespace OsuFilterSync
                 double nb = oldBpm > 0 ? oldBpm * rate : 0;
                 sb.Append(" ").Append(FormatRate(rate)).Append("x (");
                 sb.Append(nb > 0 ? Math.Round(nb, MidpointRounding.AwayFromZero).ToString("0", CultureInfo.InvariantCulture) : "?").Append("bpm)");
+                if (opt != null && opt.ChangePitch)
+                    sb.Append(rate >= 1.0 ? " NC" : " DC");
             }
             if (opt != null && opt.OverrideOdHp)
             {
@@ -125,14 +128,24 @@ namespace OsuFilterSync
             return "\"" + (s ?? "").Replace("\"", "\\\"") + "\"";
         }
 
-        private static bool RunFfmpeg(string ffmpeg, string src, string dst, double rate, out string error)
+        private static bool RunFfmpeg(string ffmpeg, string src, string dst, double rate, bool changePitch, out string error)
         {
             error = "";
-            double r = rate;
             List<string> filters = new List<string>();
-            while (r < 0.5 - 1e-9) { filters.Add("atempo=0.5"); r /= 0.5; }
-            while (r > 2.0 + 1e-9) { filters.Add("atempo=2.0"); r /= 2.0; }
-            filters.Add("atempo=" + Fmt(r, "0.######"));
+            if (changePitch)
+            {
+                // 重采样变速变调（Nightcore / Daycore 效果）：统一到 44100Hz → 按倍率解释采样率 → 再重采样回 44100Hz
+                filters.Add("aresample=44100");
+                filters.Add("asetrate=" + Fmt(44100.0 * rate, "0.######"));
+                filters.Add("aresample=44100");
+            }
+            else
+            {
+                double r = rate;
+                while (r < 0.5 - 1e-9) { filters.Add("atempo=0.5"); r /= 0.5; }
+                while (r > 2.0 + 1e-9) { filters.Add("atempo=2.0"); r /= 2.0; }
+                filters.Add("atempo=" + Fmt(r, "0.######"));
+            }
             string filter = string.Join(",", filters.ToArray());
             string ext = (Path.GetExtension(dst) ?? "").ToLowerInvariant();
             string codec = "";
@@ -324,7 +337,7 @@ namespace OsuFilterSync
                 string fileName = slash >= 0 ? cleanRel.Substring(slash + 1) : cleanRel;
                 string baseName = Path.GetFileNameWithoutExtension(fileName);
                 string ext = Path.GetExtension(fileName);
-                string newName = baseName + " " + Fmt(rate, "0.000") + "x" + ext;
+                string newName = baseName + " " + Fmt(rate, "0.000") + "x" + (opt.ChangePitch ? (rate >= 1.0 ? "_nc" : "_dc") : "") + ext;
                 newAudioRel = relDir.Length > 0 ? relDir + "/" + newName : newName;
                 string origAudioFull = Path.Combine(Path.GetDirectoryName(src) ?? "", cleanRel.Replace('/', '\\'));
                 string newAudioFull = Path.Combine(Path.GetDirectoryName(src) ?? "", (relDir.Length > 0 ? relDir.Replace('/', '\\') + "\\" : "") + newName);
@@ -333,7 +346,7 @@ namespace OsuFilterSync
                 {
                     if (string.IsNullOrEmpty(ffmpeg)) { error = "未找到 ffmpeg（请安装并加入 PATH，或设置 FFMPEG_PATH）"; return -1; }
                     string ffErr;
-                    if (!RunFfmpeg(ffmpeg, origAudioFull, newAudioFull, rate, out ffErr)) { error = "变速音频失败：" + ffErr; return -1; }
+                    if (!RunFfmpeg(ffmpeg, origAudioFull, newAudioFull, rate, opt.ChangePitch, out ffErr)) { error = "变速音频失败：" + ffErr; return -1; }
                 }
             }
 
@@ -469,7 +482,7 @@ namespace OsuFilterSync
         private readonly List<BeatmapInfo> maps;
         private readonly BeatmapInfo first;
         private NumericUpDown nudRate, nudNewBpm, nudOd, nudHp;
-        private CheckBox chkOdHp;
+        private CheckBox chkOdHp, chkPitch;
         private Label lblTarget, lblBpmOld, lblSuffix, lblFile;
         private Button btnOk, btnCancel;
         private bool initDone, syncingBpm;
@@ -482,7 +495,7 @@ namespace OsuFilterSync
             Text = "倍速谱面";
             Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
             AutoScaleMode = AutoScaleMode.None;
-            ClientSize = new Size(620, 470);
+            ClientSize = new Size(620, 494);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
@@ -508,7 +521,7 @@ namespace OsuFilterSync
             GroupBox grpRate = new GroupBox();
             grpRate.Text = "倍速 Rate 与 BPM 设置";
             grpRate.Location = new Point(14, 68);
-            grpRate.Size = new Size(592, 172);
+            grpRate.Size = new Size(592, 196);
             Controls.Add(grpRate);
 
             Label lblRate = new Label();
@@ -605,15 +618,22 @@ namespace OsuFilterSync
 
             Label lblAudioNote = new Label();
             lblAudioNote.AutoSize = false;
-            lblAudioNote.Location = new Point(14, 144);
+            lblAudioNote.Location = new Point(14, 170);
             lblAudioNote.Size = new Size(566, 20);
             lblAudioNote.ForeColor = Color.FromArgb(120, 126, 140);
-            lblAudioNote.Text = "Rate ≠ 1.00 时会用 ffmpeg 生成变速音频（文件名追加 1.200x 等）；BPM 以首段红线为准。";
+            lblAudioNote.Text = "Rate ≠ 1.00 时用 ffmpeg 生成变速音频（_nc/_dc=升降调）；BPM 以首段红线为准。";
             grpRate.Controls.Add(lblAudioNote);
+
+            chkPitch = new CheckBox();
+            chkPitch.Text = "随倍速升降调（类似 osu! Nightcore：加速升调 / 降速降调）";
+            chkPitch.AutoSize = true;
+            chkPitch.Location = new Point(14, 140);
+            chkPitch.CheckedChanged += new EventHandler(PitchChanged);
+            grpRate.Controls.Add(chkPitch);
 
             GroupBox grpOd = new GroupBox();
             grpOd.Text = "OD / HP 设置（可选）";
-            grpOd.Location = new Point(14, 250);
+            grpOd.Location = new Point(14, 274);
             grpOd.Size = new Size(592, 100);
             Controls.Add(grpOd);
 
@@ -667,7 +687,7 @@ namespace OsuFilterSync
 
             Label lblNote = new Label();
             lblNote.AutoSize = false;
-            lblNote.Location = new Point(14, 358);
+            lblNote.Location = new Point(14, 382);
             lblNote.Size = new Size(592, 60);
             lblNote.ForeColor = Color.FromArgb(120, 126, 140);
             lblNote.Text = "生成后新 .osu 会出现在原谱面同一文件夹，并自动加入本软件列表、自动分析；\n是否符合当前筛选条件，生成后会立即按条件显示或隐藏。\n变速音频使用 ffmpeg（PATH 中的 ffmpeg 或环境变量 FFMPEG_PATH）。";
@@ -675,14 +695,14 @@ namespace OsuFilterSync
 
             btnOk = new Button();
             btnOk.Text = "确定";
-            btnOk.Location = new Point(430, 420);
+            btnOk.Location = new Point(430, 446);
             btnOk.Size = new Size(80, 30);
             btnOk.Click += new EventHandler(OkClick);
             Controls.Add(btnOk);
 
             btnCancel = new Button();
             btnCancel.Text = "取消";
-            btnCancel.Location = new Point(518, 420);
+            btnCancel.Location = new Point(518, 446);
             btnCancel.Size = new Size(80, 30);
             btnCancel.DialogResult = DialogResult.Cancel;
             Controls.Add(btnCancel);
@@ -719,6 +739,7 @@ namespace OsuFilterSync
         {
             SpeedOptions o = new SpeedOptions();
             o.Rate = (double)nudRate.Value;
+            o.ChangePitch = chkPitch.Checked;
             o.OverrideOdHp = chkOdHp.Checked;
             o.Od = (double)nudOd.Value;
             o.Hp = (double)nudHp.Value;
@@ -730,6 +751,12 @@ namespace OsuFilterSync
             if (!initDone) return;
             nudOd.Enabled = chkOdHp.Checked;
             nudHp.Enabled = chkOdHp.Checked;
+            UpdatePreview();
+        }
+
+        private void PitchChanged(object sender, EventArgs e)
+        {
+            if (!initDone) return;
             UpdatePreview();
         }
 
@@ -788,6 +815,7 @@ namespace OsuFilterSync
             double r = (double)nudRate.Value;
             double bpm = first != null ? first.Bpm : 0;
             lblBpmOld.Text = "BPM（原）：" + (bpm > 0 ? bpm.ToString("0.##", CultureInfo.InvariantCulture) : "?");
+            chkPitch.Enabled = SpeedConverter.IsRateChanged(r);
             SpeedOptions o = CurrentOptions();
             string suffix = SpeedConverter.BuildSuffix(r, bpm, o);
             lblSuffix.Text = first != null ? ((first.Version ?? "") + suffix) : suffix;

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -3630,10 +3630,8 @@ namespace OsuFilterSync
                 }
                 sb.AppendLine();
                 sb.AppendLine("新 .osu 生成在原谱面同一文件夹（原文件未改）。");
-                sb.AppendLine("新谱面会自动加入本软件列表并分析，按当前筛选条件决定是否显示；osu! 需退出后重新扫描谱面缓存才能看到新谱面。");
-                MessageBox.Show(sb.ToString(), "转化完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                if (o.CreatedFiles.Count > 0) AutoAddGeneratedFiles(o.CreatedFiles, "转化");
-                else SetBusy(false);
+                sb.AppendLine("新谱面会自动加入本软件列表并分析；游戏内按 F5 刷新（或等游戏提示有新谱面后刷新）即可看到（若开启了「游戏内实时筛选」，新谱面需命中当前筛选条件才会显示）。");
+                CompleteGeneratedBatch(o.CreatedFiles, "转化", "转化完成", sb.ToString());
             };
             w.RunWorkerAsync();
         }
@@ -3758,50 +3756,54 @@ namespace OsuFilterSync
                 }
                 sb.AppendLine();
                 sb.AppendLine("新 .osu 与变速音频生成在原谱面同一文件夹（原文件未改）。");
-                sb.AppendLine("新谱面会自动加入本软件列表并分析，按当前筛选条件决定是否显示；osu! 需退出后重新扫描谱面缓存才能看到新谱面。");
-                MessageBox.Show(sb.ToString(), "倍速完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                if (o.CreatedFiles.Count > 0) AutoAddGeneratedFiles(o.CreatedFiles, "倍速");
-                else SetBusy(false);
+                sb.AppendLine("新谱面会自动加入本软件列表并分析；游戏内按 F5 刷新（或等游戏提示有新谱面后刷新）即可看到（若开启了「游戏内实时筛选」，新谱面需命中当前筛选条件才会显示）。");
+                CompleteGeneratedBatch(o.CreatedFiles, "倍速", "倍速完成", sb.ToString());
             };
             w.RunWorkerAsync();
         }
 
-        private void AutoAddGeneratedFiles(List<string> files, string label)
+        // 生成新谱面后的统一收尾：先把新谱面加入列表并立即刷新「游戏内实时筛选」文件
+        // （写 game_filter.txt），再做（异步）分析，最后才弹完成提示框。
+        // 这样生成的谱面不需要等用户点完弹窗确定，游戏内一刷新就能按当前条件看到。
+        private void CompleteGeneratedBatch(List<string> files, string label, string title, string message)
         {
             List<BeatmapInfo> added = new List<BeatmapInfo>();
             HashSet<string> known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (allItems != null)
                 for (int i = 0; i < allItems.Count; i++) if (!string.IsNullOrEmpty(allItems[i].Md5)) known.Add(allItems[i].Md5);
-            for (int i = 0; i < files.Count; i++)
+            if (files != null)
             {
-                try
+                for (int i = 0; i < files.Count; i++)
                 {
-                    if (string.IsNullOrEmpty(files[i]) || !File.Exists(Scanner.LongPath(files[i]))) continue;
-                    BeatmapInfo bi = Scanner.ParseOsu(files[i]);
-                    if (bi == null || bi.Mode != 3 || bi.Total <= 0) continue;
-                    if (!known.Add(bi.Md5)) continue;
-                    AnalyzerService.ApplyCache(bi);
-                    added.Add(bi);
+                    try
+                    {
+                        if (string.IsNullOrEmpty(files[i]) || !File.Exists(Scanner.LongPath(files[i]))) continue;
+                        BeatmapInfo bi = Scanner.ParseOsu(files[i]);
+                        if (bi == null || bi.Mode != 3 || bi.Total <= 0) continue;
+                        if (!known.Add(bi.Md5)) continue;
+                        AnalyzerService.ApplyCache(bi);
+                        added.Add(bi);
+                    }
+                    catch (Exception ex) { ErrLog.Write("auto add generated: " + ex.Message); }
                 }
-                catch (Exception ex) { ErrLog.Write("auto add generated: " + ex.Message); }
             }
-            if (added.Count == 0)
+            if (added.Count > 0)
             {
-                SetBusy(false);
-                ApplyFilters();
-                return;
+                if (allItems == null) allItems = new List<BeatmapInfo>();
+                allItems.AddRange(added);
+                allItems.Sort(delegate(BeatmapInfo a, BeatmapInfo b)
+                {
+                    int c = string.Compare(a.DisplayTitle, b.DisplayTitle, StringComparison.CurrentCultureIgnoreCase);
+                    if (c != 0) return c;
+                    c = string.Compare(a.Version, b.Version, StringComparison.CurrentCultureIgnoreCase);
+                    if (c != 0) return c;
+                    return string.Compare(a.Md5, b.Md5, StringComparison.Ordinal);
+                });
+                if (lastResult != null) { lastResult.FilesTotal += added.Count; lastResult.Parsed += added.Count; }
             }
-            if (allItems == null) allItems = new List<BeatmapInfo>();
-            allItems.AddRange(added);
-            allItems.Sort(delegate(BeatmapInfo a, BeatmapInfo b)
-            {
-                int c = string.Compare(a.DisplayTitle, b.DisplayTitle, StringComparison.CurrentCultureIgnoreCase);
-                if (c != 0) return c;
-                c = string.Compare(a.Version, b.Version, StringComparison.CurrentCultureIgnoreCase);
-                if (c != 0) return c;
-                return string.Compare(a.Md5, b.Md5, StringComparison.Ordinal);
-            });
-            if (lastResult != null) { lastResult.FilesTotal += added.Count; lastResult.Parsed += added.Count; }
+            // 先把新谱面加入当前列表并更新游戏内实时筛选（写 game_filter.txt），不等弹窗/分析
+            PopulateDifficultyValues();
+            ApplyFilters();
             List<BeatmapInfo> todo = new List<BeatmapInfo>();
             for (int i = 0; i < added.Count; i++) if (!(added[i].Analyzed && added[i].DominantKnown)) todo.Add(added[i]);
             string why = "";
@@ -3832,6 +3834,7 @@ namespace OsuFilterSync
                     {
                         prg.Value = 100;
                         lblProgress.Text = label + "完成：已自动加入 " + added.Count + " 个新谱面并分析（按当前条件筛选）";
+                        if (!string.IsNullOrEmpty(message)) MessageBox.Show(message, title, MessageBoxButtons.OK, MessageBoxIcon.Information);
                     }
                 };
                 aw.RunWorkerAsync();
@@ -3842,7 +3845,10 @@ namespace OsuFilterSync
                 PopulateDifficultyValues();
                 ApplyFilters();
                 prg.Value = 100;
-                lblProgress.Text = label + "完成：已自动加入 " + added.Count + " 个新谱面（按当前条件筛选）";
+                lblProgress.Text = added.Count > 0
+                    ? (label + "完成：已自动加入 " + added.Count + " 个新谱面（按当前条件筛选）")
+                    : (label + "完成");
+                if (!string.IsNullOrEmpty(message)) MessageBox.Show(message, title, MessageBoxButtons.OK, MessageBoxIcon.Information);
                 if (todo.Count > 0)
                     MessageBox.Show(label + "完成，新谱面已加入列表 " + added.Count + " 个；但未能自动分析（" + (why ?? "") + "）。\n星数/键型/难度筛选需先分析。", label + "完成", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
