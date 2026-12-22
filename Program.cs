@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -1768,8 +1768,8 @@ namespace OsuFilterSync
     internal sealed class MainForm : Form
     {
         private TextBox txtPath, txtColl, txtSearch, txtRcSearch, txtLnSearch;
-        private Button btnBrowse, btnScan, btnAnalyze, btnSync, btnKeySelect, btnInject, btnConvert, btnConvertCur, btnSpeedCur, btnZoomOut, btnZoomIn, btnSelectAll, btnClearSel;
-            private CheckBox chkLaunch, chkAuto, chkOnlyAnalyzed, chkGameHook;
+        private Button btnBrowse, btnScan, btnAnalyze, btnSync, btnKeySelect, btnInject, btnConvert, btnSpeedBatch, btnConvertCur, btnSpeedCur, btnZoomOut, btnZoomIn, btnSelectAll, btnClearSel;
+        private CheckBox chkAuto, chkOnlyAnalyzed, chkGameHook;
         private ComboBox cboLnMin, cboLnMax, cboStarMin, cboStarMax;
         private ComboBox cboRcMinOp, cboRcMinVal, cboRcMaxOp, cboRcMaxVal;
         private ComboBox cboDlnMinOp, cboDlnMinVal, cboDlnMaxOp, cboDlnMaxVal;
@@ -1966,26 +1966,12 @@ namespace OsuFilterSync
 
             btnScan = MakeButton("btnScan", "扫描谱面", 18, 138, 110, 34);
             btnAnalyze = MakeButton("btnAnalyze", "分析当前列表（Mixed）", 134, 138, 200, 34);
-            btnSync = MakeButton("btnSync", "同步到游戏收藏夹", 340, 138, 200, 34);
-            btnConvert = MakeButton("btnConvert", "转化谱面…", 546, 138, 110, 34);
-            chkLaunch = new CheckBox();
-            chkLaunch.Name = "chkLaunch";
-            chkLaunch.Text = "同步后启动 osu!";
-            chkLaunch.AutoSize = true;
-            chkLaunch.Location = new Point(662, 145);
-            chkLaunch.Checked = false;
-            chkAuto = new CheckBox();
-            chkAuto.Name = "chkAuto";
-            chkAuto.Text = "自动同步（改动即写入）";
-            chkAuto.AutoSize = true;
-            chkAuto.Location = new Point(792, 145);
-            chkAuto.Checked = false;
+            btnConvert = MakeButton("btnConvert", "转化谱面…", 340, 138, 110, 34);
+            btnSpeedBatch = MakeButton("btnSpeedBatch", "倍速谱面…", 456, 138, 150, 34);
             Controls.Add(btnScan);
             Controls.Add(btnAnalyze);
-            Controls.Add(btnSync);
             Controls.Add(btnConvert);
-            Controls.Add(chkLaunch);
-            Controls.Add(chkAuto);
+            Controls.Add(btnSpeedBatch);
 
             prg = new UiTheme.ThemeProgressBar();
             prg.Name = "prg";
@@ -1999,7 +1985,16 @@ namespace OsuFilterSync
             Controls.Add(MakeLabel("lblColl", "收藏夹名：", 18, 214, true));
             txtColl = MakeTextBox("txtColl", 86, 209, 240, "");
             Controls.Add(txtColl);
-            Controls.Add(MakeGrayLabel("lblSchemeHint", "条件改动即时生效", 340, 214));
+            btnSync = MakeButton("btnSync", "同步到游戏收藏夹", 334, 205, 180, 30);
+            Controls.Add(btnSync);
+            chkAuto = new CheckBox();
+            chkAuto.Name = "chkAuto";
+            chkAuto.Text = "自动同步（改动即写入）";
+            chkAuto.AutoSize = true;
+            chkAuto.Location = new Point(524, 214);
+            chkAuto.Checked = false;
+            Controls.Add(chkAuto);
+            Controls.Add(MakeGrayLabel("lblSchemeHint", "条件改动即时生效", 706, 214));
 
             // LN 占比行
             Controls.Add(MakeLabel("lblLn", "LN 占比：", 18, 250, true));
@@ -2131,7 +2126,7 @@ namespace OsuFilterSync
             lst.Columns.Add("LN难度", 92);
             Controls.Add(lst);
 
-            Label hint = MakeLabel("lblHint", "提示：条件即时筛选；勾选后「同步」「转化谱面…」只处理勾选谱面（列表上方可全选/清空）；「转化/倍速当前谱面」针对游戏当前选中谱面，新谱面自动加入并分析。\r\n自动同步与实时筛选按当前筛选结果全部生效；右上角可缩放（Ctrl+0 复位）、「置顶」保持窗口最前、「简化」一键切小窗（Esc 退出）；星数/键型/难度筛选需先点「分析当前列表（Mixed）」。", 18, 768, false);
+            Label hint = MakeLabel("lblHint", "提示：条件即时筛选；勾选后「同步」「转化谱面…」「倍速谱面…」只处理勾选谱面（列表上方可全选/清空）；「转化/倍速当前谱面」针对游戏当前选中谱面，新谱面自动加入并分析。\r\n自动同步与实时筛选按当前筛选结果全部生效；右上角可缩放（Ctrl+0 复位）、「置顶」保持窗口最前、「简化」一键切小窗（Esc 退出）；星数/键型/难度筛选需先点「分析当前列表（Mixed）」。", 18, 768, false);
             hint.Size = new Size(984, 46);
             hint.ForeColor = Color.FromArgb(120, 126, 140);
             Controls.Add(hint);
@@ -2168,6 +2163,7 @@ namespace OsuFilterSync
             btnAnalyze.Click += btnAnalyze_Click;
             btnSync.Click += btnSync_Click;
             btnConvert.Click += btnConvert_Click;
+            btnSpeedBatch.Click += btnSpeedBatch_Click;
             btnConvertCur.Click += btnConvertCur_Click;
             btnSpeedCur.Click += btnSpeedCur_Click;
             btnSelectAll.Click += btnSelectAll_Click;
@@ -2307,6 +2303,7 @@ namespace OsuFilterSync
             btnAnalyze.Enabled = !busy && allItems != null && results != null && results.Count > 0;
             btnSync.Enabled = !busy && allItems != null && selectedMd5s.Count > 0;
             btnConvert.Enabled = !busy && allItems != null && selectedMd5s.Count > 0;
+            btnSpeedBatch.Enabled = !busy && allItems != null && selectedMd5s.Count > 0;
             btnSelectAll.Enabled = !busy && allItems != null && results != null && results.Count > 0;
             btnClearSel.Enabled = !busy && selectedMd5s.Count > 0;
             btnConvertCur.Enabled = !busy && currentGameMap != null;
@@ -2314,7 +2311,6 @@ namespace OsuFilterSync
             btnKeySelect.Enabled = !busy;
             txtColl.Enabled = !busy;
             chkAuto.Enabled = !busy;
-            chkLaunch.Enabled = !busy;
             chkGameHook.Enabled = !busy && !injecting;
             btnInject.Enabled = !busy && !injecting;
         }
@@ -2595,12 +2591,10 @@ namespace OsuFilterSync
             {
                 SyncOutcome o = SyncMd5s(selMaps);
                 pendingSync = false;
-                string extra = "";
-                if (chkLaunch.Checked) extra = LaunchOsu();
                 lblProgress.Text = "已同步：收藏夹「" + name + "」共 " + o.Total + " 个难度";
                 UpdateOsuStatus();
                 string backupLine = o.Changed ? ("备份文件：\n" + o.BackupPath) : "（未修改文件，无需备份）";
-            MessageBox.Show(o.Message + "\n" + backupLine + "\n\n游戏内（请重新打开 osu!）：选歌 → Collections → 点击收藏夹「" + name + "」。" + extra, "同步完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            MessageBox.Show(o.Message + "\n" + backupLine + "\n\n游戏内（请重新打开 osu!）：选歌 → Collections → 点击收藏夹「" + name + "」。", "同步完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
             catch (Exception ex)
             {
@@ -3244,14 +3238,12 @@ namespace OsuFilterSync
             x = DPI(10);
             x = PutCtrlH("btnScan", x, 86, 96, 28, 4);
             x = PutCtrlH("btnAnalyze", x, 86, 150, 28, 4);
-            x = PutCtrlH("btnSync", x, 86, 136, 28, 4);
-            Control bc = CtlByName("btnConvert");
-            if (bc != null) { bc.Location = new Point(x, DPI(86)); bc.Size = new Size(W - DPI(10) - x, DPI(28)); }
+            x = PutCtrlH("btnConvert", x, 86, 96, 28, 4);
+            Control bsb = CtlByName("btnSpeedBatch");
+            if (bsb != null) { bsb.Location = new Point(x, DPI(86)); bsb.Size = new Size(W - DPI(10) - x, DPI(28)); }
 
             x = DPI(10);
             x = PutCtrlH("btnInject", x, 120, 112, 26, 8);
-            x = PutCtrl("chkLaunch", x, 124, 0, 12);
-            x = PutCtrl("chkAuto", x, 124, 0, 14);
 
             Control pr = CtlByName("prg");
             if (pr != null) { pr.Location = new Point(DPI(10), DPI(152)); pr.Size = new Size(DPI(190), DPI(14)); }
@@ -3261,7 +3253,9 @@ namespace OsuFilterSync
             x = DPI(10);
             x = PutCtrl("lblColl", x, 184, 0, 6);
             Control tc = CtlByName("txtColl");
-            if (tc != null) { tc.Location = new Point(x, DPI(180)); tc.Size = new Size(DPI(210), DPI(23)); }
+            if (tc != null) { tc.Location = new Point(x, DPI(180)); tc.Size = new Size(DPI(118), DPI(23)); x = tc.Right + DPI(4); }
+            x = PutCtrlH("btnSync", x, 178, 118, 26, 4);
+            PutCtrl("chkAuto", x, 184, 0, 0);
 
             x = DPI(10);
             x = PutCtrl("lblLn", x, 212, 0, 4);
@@ -3673,6 +3667,28 @@ namespace OsuFilterSync
                 return;
             }
             ConvertMaps(new List<BeatmapInfo> { b });
+        }
+
+        private void btnSpeedBatch_Click(object sender, EventArgs e)
+        {
+            if (busy) return;
+            if (allItems == null)
+            {
+                MessageBox.Show("请先扫描谱面。", "倍速谱面", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (selectedMd5s.Count == 0)
+            {
+                MessageBox.Show("请先在列表中勾选要倍速的谱面（可用「全选」选中当前筛选出的全部谱面）。", "尚未选择谱面", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            List<BeatmapInfo> sel = SelectedMaps();
+            if (sel.Count == 0)
+            {
+                MessageBox.Show("已选谱面不在当前扫描结果中，请重新扫描或重新勾选。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            SpeedMaps(sel);
         }
 
         // ---------------------------- 倍速谱面 ----------------------------

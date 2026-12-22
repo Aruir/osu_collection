@@ -12,6 +12,14 @@ using System.Windows.Forms;
 
 namespace OsuFilterSync
 {
+    internal sealed class SectionGapSetting
+    {
+        public int SectionIndex;          // 0-based index of red-line timing section
+        public bool UseCustom;            // true = GapMs；false = Denominator
+        public int Denominator = 4;
+        public double GapMs = 120.0;
+    }
+
     internal sealed class ConvertOptions
     {
         public int Mode;                  // 0 = 长条转 note (ln=0)，1 = note 转长条 (ln=1)
@@ -21,6 +29,7 @@ namespace OsuFilterSync
         public int GapDenominator = 4;    // 1/1, 1/2, 1/3, 1/4, 1/5, 1/6, 1/7, 1/8, 1/9, 1/12, 1/16
         public bool UseCustomGap;         // true = 使用 GapMs 固定毫秒间隔
         public double GapMs = 120.0;
+        public List<SectionGapSetting> SectionGaps = new List<SectionGapSetting>(); // 按 timing 段单独覆盖间隔
         public bool UseMinLength;         // true = 转化后长度低于 MinLengthMs 的 note 不转化
         public double MinLengthMs = 20.0;
         public bool AllObjects;           // false = 只转化 note；true = 所有物件转化填满
@@ -154,6 +163,19 @@ namespace OsuFilterSync
             {
                 int d = opt.GapDenominator > 0 ? opt.GapDenominator : 4;
                 sb.Append("_1-").Append(d.ToString(CultureInfo.InvariantCulture));
+            }
+            if (opt.SectionGaps != null && opt.SectionGaps.Count > 0)
+            {
+                List<SectionGapSetting> segs = new List<SectionGapSetting>(opt.SectionGaps);
+                segs.Sort(delegate(SectionGapSetting a, SectionGapSetting b) { return a.SectionIndex.CompareTo(b.SectionIndex); });
+                for (int i = 0; i < segs.Count; i++)
+                {
+                    SectionGapSetting sg = segs[i];
+                    if (sg == null) continue;
+                    sb.Append("_seg").Append((sg.SectionIndex + 1).ToString(CultureInfo.InvariantCulture)).Append("=");
+                    if (sg.UseCustom) sb.Append("gap").Append(FormatNum(sg.GapMs)).Append("ms");
+                    else sb.Append("1-").Append((sg.Denominator > 0 ? sg.Denominator : 4).ToString(CultureInfo.InvariantCulture));
+                }
             }
             if (opt.UseMinLength) sb.Append("_min=").Append(FormatNum(opt.MinLengthMs)).Append("ms");
             if (opt.AllObjects) sb.Append("_all");
@@ -421,8 +443,6 @@ namespace OsuFilterSync
             {
                 // note → 长条：按列找“同列下一个物件”；间隔不足以留出间隔时，前一个物件不转化；
                 // 后一个物件会再与它后面的同列物件比较，间隔足够则转化
-                int denom = opt.GapDenominator;
-                if (denom <= 0) denom = 4;
                 bool[] blocked = new bool[lines.Length];
                 foreach (KeyValuePair<int, List<HitObj>> kv in lanes)
                 {
@@ -432,17 +452,7 @@ namespace OsuFilterSync
                         HitObj a = lane[i];
                         HitObj b = lane[i + 1];
                         double dist = (double)b.Time - (double)a.Time;
-                        bool tooClose;
-                        if (opt.UseCustomGap)
-                        {
-                            tooClose = dist <= opt.GapMs;
-                        }
-                        else
-                        {
-                            double bl = BeatLengthAt(tps, a.Time);
-                            if (bl <= 0) bl = 500;
-                            tooClose = dist <= bl / denom;
-                        }
+                        bool tooClose = dist <= GapMsAt(opt, tps, a.Time);
                         if (tooClose)
                         {
                             blocked[a.LineIndex] = true;
@@ -465,10 +475,7 @@ namespace OsuFilterSync
                     if (blocked[ob.LineIndex]) continue;           // 与同列下一个物件间隔不足 → 不转化
                     if (InBreak(ob.Time, breaks)) continue;       // 休息段内不产生/改动长条
                     if (ob.NextTime < 0) continue;                 // 同列没有下一个物件 → 无法填满
-                    double beatLength = BeatLengthAt(tps, ob.Time);
-                    int gap = opt.UseCustomGap
-                        ? (int)Math.Round(opt.GapMs, MidpointRounding.AwayFromZero)
-                        : (int)Math.Round(beatLength / denom, MidpointRounding.AwayFromZero);
+                    int gap = (int)Math.Round(GapMsAt(opt, tps, ob.Time), MidpointRounding.AwayFromZero);
                     if (gap < 0) gap = 0;
                     long tail = (long)ob.NextTime - gap;
                     long breakStart = NextBreakStart(ob.Time, breaks);
@@ -622,6 +629,41 @@ namespace OsuFilterSync
             return bl > 0 ? bl : 500.0;
         }
 
+        private static int SectionIndexAt(List<BeatTime> tps, int t)
+        {
+            int idx = 0;
+            for (int i = 0; i < tps.Count && tps[i].Time <= t; i++) idx = i;
+            return idx;
+        }
+
+        private static SectionGapSetting FindSectionGap(ConvertOptions opt, int sectionIndex)
+        {
+            if (opt == null || opt.SectionGaps == null) return null;
+            for (int i = 0; i < opt.SectionGaps.Count; i++)
+            {
+                SectionGapSetting sg = opt.SectionGaps[i];
+                if (sg != null && sg.SectionIndex == sectionIndex) return sg;
+            }
+            return null;
+        }
+
+        /// <summary>某时间点使用的间隔(ms)：优先该 BPM 段单独设置，其次全局默认。</summary>
+        private static double GapMsAt(ConvertOptions opt, List<BeatTime> tps, int t)
+        {
+            int si = SectionIndexAt(tps, t);
+            SectionGapSetting sg = FindSectionGap(opt, si);
+            if (sg != null)
+            {
+                if (sg.UseCustom) return sg.GapMs;
+                int d = sg.Denominator > 0 ? sg.Denominator : 4;
+                return BeatLengthAt(tps, t) / d;
+            }
+            if (opt.UseCustomGap) return opt.GapMs;
+            int denom = opt.GapDenominator;
+            if (denom <= 0) denom = 4;
+            return BeatLengthAt(tps, t) / denom;
+        }
+
         private static string LongPath(string path)
         {
             if (path.Length < 248) return path;
@@ -638,57 +680,289 @@ namespace OsuFilterSync
     // ========================================================================
 
 
-    /// <summary>自绘 timing 表（深色主题；替代 ListView 避免空白区颜色问题）。</summary>
+    /// <summary>自绘 timing 表（深色主题；每个 BPM 段可单独选择间隔分度或自定义 ms）。</summary>
     internal sealed class TimingTable : Control
     {
-        public readonly List<string[]> Rows = new List<string[]>();
-        public readonly string[] Headers = new string[] { "起始时间(ms)", "BPM", "当前间隔(ms)" };
-        public readonly int[] ColWidths = new int[] { 130, 130, 200 };
+        public readonly string[] Headers = new string[] { "起始时间(ms)", "BPM", "间隔设置", "当前间隔(ms)" };
+        public readonly int[] ColWidths = new int[] { 112, 60, 248, 128 };
+        public event EventHandler GapChanged;
+
+        private readonly int[] denoms = new int[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16 };
+        private readonly string[] denomTexts = new string[] { "1/1", "1/2", "1/3", "1/4", "1/5", "1/6", "1/7", "1/8", "1/9", "1/12", "1/16" };
+        private List<LnConverter.TimingSection> sections = new List<LnConverter.TimingSection>();
+        private readonly List<ComboBox> combos = new List<ComboBox>();
+        private readonly List<NumericUpDown> nuds = new List<NumericUpDown>();
+        private Panel host;
+        private VScrollBar vs;
+        private int scrollRow;
+        private int defaultDenom = 4;
+        private bool defaultUseCustom;
+        private double defaultGapMs = 120.0;
+        private float scale = 1f;
+        private bool building;
+        private bool syncingScroll;
+
+        private static readonly Color ColBg = Color.FromArgb(28, 25, 44);
+        private static readonly Color ColBgAlt = Color.FromArgb(24, 21, 39);
+        private static readonly Color ColHeadBg = Color.FromArgb(42, 36, 66);
+        private static readonly Color ColFg = Color.FromArgb(240, 238, 252);
+        private static readonly Color ColHeadFg = Color.FromArgb(206, 198, 238);
+        private static readonly Color ColBorder = Color.FromArgb(64, 56, 98);
 
         public TimingTable()
         {
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            BackColor = ColBg;
+            host = new Panel();
+            host.BackColor = ColBg;
+            host.Paint += new PaintEventHandler(HostPaint);
+            Controls.Add(host);
+            vs = new VScrollBar();
+            vs.Visible = false;
+            vs.Width = 16;
+            vs.Scroll += delegate(object s, ScrollEventArgs e)
+            {
+                if (syncingScroll) return;
+                scrollRow = vs.Value;
+                PositionRowControls();
+                Invalidate();
+                host.Invalidate();
+            };
+            host.Controls.Add(vs);
         }
+
+        private int S(double v) { return (int)Math.Round(v * scale); }
 
         public void ScaleColumns(float s)
         {
+            scale = s > 0.1f ? s : 1f;
             for (int i = 0; i < ColWidths.Length; i++) ColWidths[i] = (int)Math.Round(ColWidths[i] * s);
+            vs.Width = S(16);
+            LayoutRows();
+        }
+
+        public void SetSections(List<LnConverter.TimingSection> secs)
+        {
+            sections = secs != null ? secs : new List<LnConverter.TimingSection>();
+            building = true;
+            while (combos.Count < sections.Count)
+            {
+                ComboBox cb = new ComboBox();
+                cb.DropDownStyle = ComboBoxStyle.DropDownList;
+                cb.Items.Add("默认（用下方全局设置）");
+                cb.Items.AddRange(denomTexts);
+                cb.Items.Add("自定义 ms");
+                cb.SelectedIndex = 0;
+                cb.Width = S(170);
+                NumericUpDown nud = new NumericUpDown();
+                nud.DecimalPlaces = 1;
+                nud.Minimum = 1;
+                nud.Maximum = 5000;
+                nud.Increment = 5;
+                nud.Width = S(64);
+                nud.Value = (decimal)Math.Round(Math.Min(5000.0, Math.Max(1.0, defaultGapMs)), 1);
+                nud.Visible = false;
+                ComboBox cx = cb;
+                NumericUpDown nx = nud;
+                cb.SelectedIndexChanged += delegate(object s, EventArgs e)
+                {
+                    if (building) return;
+                    nx.Visible = cx.SelectedIndex == denomTexts.Length + 1;
+                    PositionRowControls();
+                    host.Invalidate();
+                    if (GapChanged != null) GapChanged(this, EventArgs.Empty);
+                };
+                nud.ValueChanged += delegate(object s, EventArgs e)
+                {
+                    if (building) return;
+                    host.Invalidate();
+                    if (GapChanged != null) GapChanged(this, EventArgs.Empty);
+                };
+                combos.Add(cb);
+                nuds.Add(nud);
+                host.Controls.Add(cb);
+                host.Controls.Add(nud);
+            }
+            while (combos.Count > sections.Count)
+            {
+                int last = combos.Count - 1;
+                host.Controls.Remove(combos[last]);
+                host.Controls.Remove(nuds[last]);
+                combos[last].Dispose();
+                nuds[last].Dispose();
+                combos.RemoveAt(last);
+                nuds.RemoveAt(last);
+            }
+            building = false;
+            scrollRow = 0;
+            LayoutRows();
+            Invalidate();
+        }
+
+        public void UpdateDefaults(int denom, bool useCustom, double gapMs)
+        {
+            defaultDenom = denom > 0 ? denom : 4;
+            defaultUseCustom = useCustom;
+            defaultGapMs = gapMs > 0 ? gapMs : 120.0;
+            host.Invalidate();
+        }
+
+        public List<SectionGapSetting> CollectOverrides()
+        {
+            List<SectionGapSetting> list = new List<SectionGapSetting>();
+            for (int i = 0; i < sections.Count && i < combos.Count; i++)
+            {
+                ComboBox cb = combos[i];
+                if (cb.SelectedIndex <= 0) continue;
+                SectionGapSetting sg = new SectionGapSetting();
+                sg.SectionIndex = i;
+                double bl = sections[i].BeatLength > 0 ? sections[i].BeatLength : 500.0;
+                if (cb.SelectedIndex <= denomTexts.Length)
+                {
+                    sg.UseCustom = false;
+                    sg.Denominator = denoms[cb.SelectedIndex - 1];
+                    sg.GapMs = Math.Round(bl / sg.Denominator, MidpointRounding.AwayFromZero);
+                }
+                else
+                {
+                    sg.UseCustom = true;
+                    sg.GapMs = (double)nuds[i].Value;
+                }
+                list.Add(sg);
+            }
+            return list;
+        }
+
+        private double RowGap(int i)
+        {
+            double bl = sections[i].BeatLength > 0 ? sections[i].BeatLength : 500.0;
+            if (i >= 0 && i < combos.Count)
+            {
+                ComboBox cb = combos[i];
+                if (cb.SelectedIndex > 0)
+                {
+                    if (cb.SelectedIndex <= denomTexts.Length)
+                    {
+                        int d = denoms[cb.SelectedIndex - 1];
+                        return Math.Round(bl / d, MidpointRounding.AwayFromZero);
+                    }
+                    return Math.Round((double)nuds[i].Value, MidpointRounding.AwayFromZero);
+                }
+            }
+            return defaultUseCustom
+                ? Math.Round(defaultGapMs, MidpointRounding.AwayFromZero)
+                : Math.Round(bl / defaultDenom, MidpointRounding.AwayFromZero);
+        }
+
+        private int RowH { get { return Math.Max(S(24), Font.Height + S(4)); } }
+        private int HeaderH { get { return Math.Max(S(24), Font.Height + S(8)); } }
+
+        private void LayoutRows()
+        {
+            int hh = HeaderH;
+            int x0 = ColWidths[0] + ColWidths[1];
+            host.Location = new Point(x0, hh);
+            host.Size = new Size(Math.Max(1, Width - x0), Math.Max(1, Height - hh));
+            int visibleRows = Math.Max(1, host.Height / Math.Max(1, RowH));
+            int maxScroll = Math.Max(0, sections.Count - visibleRows);
+            if (scrollRow < 0) scrollRow = 0;
+            if (scrollRow > maxScroll) scrollRow = maxScroll;
+            syncingScroll = true;
+            vs.Visible = maxScroll > 0;
+            if (vs.Visible)
+            {
+                vs.Location = new Point(host.Width - vs.Width, 0);
+                vs.Size = new Size(vs.Width, Math.Max(10, host.Height));
+                vs.Minimum = 0;
+                vs.LargeChange = Math.Max(1, visibleRows);
+                vs.SmallChange = 1;
+                vs.Maximum = Math.Max(0, sections.Count - 1);
+                vs.Value = Math.Min(Math.Max(0, scrollRow), Math.Max(0, vs.Maximum - vs.LargeChange + 1));
+            }
+            syncingScroll = false;
+            PositionRowControls();
+        }
+
+        private void PositionRowControls()
+        {
+            int rowH = RowH;
+            for (int i = 0; i < combos.Count; i++)
+            {
+                int y = (i - scrollRow) * rowH;
+                bool visRow = y + rowH > 0 && y < host.Height;
+                ComboBox cb = combos[i];
+                NumericUpDown nud = nuds[i];
+                cb.Visible = visRow;
+                if (visRow)
+                {
+                    cb.Location = new Point(S(4), y + Math.Max(0, (rowH - cb.Height) / 2));
+                    nud.Visible = cb.SelectedIndex == denomTexts.Length + 1;
+                    nud.Location = new Point(cb.Right + S(4), y + Math.Max(0, (rowH - nud.Height) / 2));
+                }
+                else
+                {
+                    nud.Visible = false;
+                }
+            }
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            LayoutRows();
+            Invalidate();
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
-            Color bg = Color.FromArgb(28, 25, 44), bgAlt = Color.FromArgb(24, 21, 39), hbg = Color.FromArgb(42, 36, 66);
-            Color fg = Color.FromArgb(240, 238, 252), hfg = Color.FromArgb(206, 198, 238), bd = Color.FromArgb(64, 56, 98);
-            using (SolidBrush b = new SolidBrush(bg)) g.FillRectangle(b, ClientRectangle);
-            int hh = Math.Min(Height, Font.Height + 10);
-            using (SolidBrush b = new SolidBrush(hbg)) g.FillRectangle(b, 0, 0, Width, hh);
+            using (SolidBrush b = new SolidBrush(ColBg)) g.FillRectangle(b, ClientRectangle);
+            int hh = HeaderH;
+            using (SolidBrush b = new SolidBrush(ColHeadBg)) g.FillRectangle(b, 0, 0, Width, hh);
             int x = 0;
             for (int i = 0; i < Headers.Length && i < ColWidths.Length; i++)
             {
-                Rectangle r = new Rectangle(x + 6, 0, Math.Max(1, ColWidths[i] - 8), hh);
-                TextRenderer.DrawText(g, Headers[i], Font, r, hfg, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+                Rectangle r = new Rectangle(x + S(4), 0, Math.Max(1, ColWidths[i] - S(8)), hh);
+                TextRenderer.DrawText(g, Headers[i], Font, r, ColHeadFg, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
                 x += ColWidths[i];
             }
-            using (Pen p = new Pen(bd)) g.DrawLine(p, 0, hh - 1, Width, hh - 1);
-            int rowH = Font.Height + 6;
-            int y = hh;
-            for (int ri = 0; ri < Rows.Count; ri++)
+            using (Pen p = new Pen(ColBorder)) g.DrawLine(p, 0, hh - 1, Width, hh - 1);
+            int rowH = RowH;
+            int c1 = ColWidths[0];
+            int leftW = c1 + ColWidths[1];
+            for (int ri = 0; ri < sections.Count; ri++)
             {
-                if (y >= Height) break;
-                Color rb = (ri % 2 == 0) ? bg : bgAlt;
-                using (SolidBrush b = new SolidBrush(rb)) g.FillRectangle(b, 0, y, Width, rowH);
-                x = 0;
-                string[] row = Rows[ri];
-                for (int ci = 0; ci < row.Length && ci < ColWidths.Length; ci++)
-                {
-                    Rectangle r = new Rectangle(x + 6, y, Math.Max(1, ColWidths[ci] - 8), rowH);
-                    TextRenderer.DrawText(g, row[ci] ?? "", Font, r, fg, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
-                    x += ColWidths[ci];
-                }
-                y += rowH;
+                int y = hh + (ri - scrollRow) * rowH;
+                if (y + rowH <= hh || y >= Height) continue;
+                using (SolidBrush b = new SolidBrush((ri % 2 == 0) ? ColBg : ColBgAlt)) g.FillRectangle(b, 0, y, leftW, rowH);
+                LnConverter.TimingSection sc = sections[ri];
+                string t1 = Math.Round(sc.Time).ToString("0", CultureInfo.InvariantCulture);
+                string t2 = sc.Bpm.ToString("0.##", CultureInfo.InvariantCulture);
+                Rectangle r1 = new Rectangle(S(4), y, Math.Max(1, ColWidths[0] - S(8)), rowH);
+                Rectangle r2 = new Rectangle(c1 + S(4), y, Math.Max(1, ColWidths[1] - S(8)), rowH);
+                TextRenderer.DrawText(g, t1, Font, r1, ColFg, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+                TextRenderer.DrawText(g, t2, Font, r2, ColFg, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
             }
-            using (Pen p = new Pen(bd)) g.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
+            using (Pen p = new Pen(ColBorder)) g.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
+        }
+
+        private void HostPaint(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            int rowH = RowH;
+            int col2W = ColWidths[2];
+            int gapX = col2W;
+            int gapW = Math.Max(1, host.Width - gapX - (vs.Visible ? vs.Width : 0));
+            for (int ri = 0; ri < sections.Count; ri++)
+            {
+                int y = (ri - scrollRow) * rowH;
+                if (y + rowH <= 0 || y >= host.Height) continue;
+                using (SolidBrush b = new SolidBrush((ri % 2 == 0) ? ColBg : ColBgAlt)) g.FillRectangle(b, 0, y, host.Width, rowH);
+                string gt = RowGap(ri).ToString("0", CultureInfo.InvariantCulture);
+                Rectangle rg = new Rectangle(gapX + S(4), y, Math.Max(1, gapW - S(8)), rowH);
+                TextRenderer.DrawText(g, gt, Font, rg, ColFg, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            }
+            using (Pen p = new Pen(ColBorder)) g.DrawLine(p, 0, 0, 0, host.Height);
         }
     }
 
@@ -783,7 +1057,8 @@ namespace OsuFilterSync
 
             lvTiming = new TimingTable();
             lvTiming.Location = new Point(14, 96);
-            lvTiming.Size = new Size(584, 112);
+            lvTiming.Size = new Size(584, 124);
+            lvTiming.GapChanged += new EventHandler(TimingGapChanged);
             grpLnOptions.Controls.Add(lvTiming);
 
             Label lblGap = new Label();
@@ -930,7 +1205,7 @@ namespace OsuFilterSync
             Controls.Add(lblSuffixPreview);
 
             Label lblNote = new Label();
-            lblNote.Text = "新难度名 = 原难度名 + \" 后缀\"；新 .osu 生成在原谱面同一文件夹（原谱面不被修改，目标已存在则跳过）。\nWindows 文件名不能含 \"/\"，分度在文件名/难度名中写作 1-4 等（如 noodle_1-4_min=20ms、noodle_gap=120ms_min=30ms）；\n未设置的最低长度 / 自定义间隔不会写进后缀。";
+            lblNote.Text = "新难度名 = 原难度名 + \" 后缀\"；新 .osu 生成在原谱面同一文件夹（原谱面不被修改，目标已存在则跳过）。\nWindows 文件名不能含 \"/\"，分度在文件名/难度名中写作 1-4 等（如 noodle_1-4_min=20ms、noodle_gap=120ms_min=30ms）；各段单独设置写作 _seg2=1-4 / _seg4=gap40ms。\n未设置的最低长度 / 自定义间隔不会写进后缀。";
             lblNote.AutoSize = false;
             lblNote.Location = new Point(18, 580);
             lblNote.Size = new Size(604, 56);
@@ -983,6 +1258,7 @@ namespace OsuFilterSync
                 lvTiming.ScaleColumns(s);
                 ResumeLayout(true);
             }
+            lvTiming.SetSections(sections);
             initDone = true;
             UpdateEnabledStates();
             OdHpChanged(null, EventArgs.Empty);
@@ -1005,6 +1281,12 @@ namespace OsuFilterSync
         {
             if (!initDone) return;
             UpdateEnabledStates();
+            RefreshGapInfo();
+        }
+
+        private void TimingGapChanged(object sender, EventArgs e)
+        {
+            if (!initDone) return;
             RefreshGapInfo();
         }
 
@@ -1041,6 +1323,7 @@ namespace OsuFilterSync
             o.AllObjects = rbAllObjects.Checked;
             o.UseCustomGap = chkCustomGap.Checked;
             o.GapMs = (double)nudGapMs.Value;
+            o.SectionGaps = lvTiming != null ? lvTiming.CollectOverrides() : new List<SectionGapSetting>();
             o.UseMinLength = chkMinLength.Checked;
             o.MinLengthMs = (double)nudMin.Value;
             return o;
@@ -1066,20 +1349,7 @@ namespace OsuFilterSync
                 lblBpm.Text = string.Format(CultureInfo.InvariantCulture, "BPM：多段，共 {0} 段（见下方 timing 表）", sections.Count);
             }
 
-            lvTiming.Rows.Clear();
-            for (int i = 0; i < sections.Count; i++)
-            {
-                LnConverter.TimingSection sc = sections[i];
-                double gapVal = o.UseCustomGap ? fixedGap : Math.Round(sc.BeatLength / (double)denom, MidpointRounding.AwayFromZero);
-                string[] row = new string[]
-                {
-                    Math.Round(sc.Time).ToString("0", CultureInfo.InvariantCulture),
-                    sc.Bpm.ToString("0.##", CultureInfo.InvariantCulture),
-                    gapVal.ToString("0", CultureInfo.InvariantCulture)
-                };
-                lvTiming.Rows.Add(row);
-            }
-            lvTiming.Invalidate();
+            lvTiming.UpdateDefaults(denom, o.UseCustomGap, fixedGap);
 
             if (sections.Count <= 1)
             {
@@ -1095,9 +1365,9 @@ namespace OsuFilterSync
             else
             {
                 if (o.UseCustomGap)
-                    lblGapNow.Text = string.Format(CultureInfo.InvariantCulture, "当前间隔：固定 {0:0.##} ms（各段相同，见 timing 表）", (double)nudGapMs.Value);
+                    lblGapNow.Text = string.Format(CultureInfo.InvariantCulture, "各 BPM 段可在「间隔设置」列单独选择分度或自定义 ms；默认固定 {0:0.##} ms。", (double)nudGapMs.Value);
                 else
-                    lblGapNow.Text = string.Format(CultureInfo.InvariantCulture, "当前分度 1/{0}：各 BPM 段对应的间隔见下表「当前间隔(ms)」", denom);
+                    lblGapNow.Text = string.Format(CultureInfo.InvariantCulture, "各 BPM 段可在「间隔设置」列单独选择分度或自定义 ms；默认为 1/{0}（见「当前间隔(ms)」）。", denom);
             }
             RefreshSuffixPreview();
         }
