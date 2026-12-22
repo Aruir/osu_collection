@@ -166,13 +166,22 @@ namespace OsuFilterSync
                 using (Process p = Process.Start(psi))
                 {
                     if (p == null) { error = "无法启动 ffmpeg"; return false; }
-                    string err = p.StandardError.ReadToEnd();
+                    StringBuilder errBuf = new StringBuilder();
+                    p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e)
+                    {
+                        if (e.Data == null) return;
+                        lock (errBuf) { if (errBuf.Length < 2000) errBuf.AppendLine(e.Data); }
+                    };
+                    p.BeginErrorReadLine();
                     if (!p.WaitForExit(180000))
                     {
                         try { p.Kill(); } catch { }
-                        error = "ffmpeg 处理超时";
+                        error = "ffmpeg 处理超时（180 秒）";
                         return false;
                     }
+                    try { p.WaitForExit(); } catch { }
+                    string err;
+                    lock (errBuf) err = errBuf.ToString();
                     if (p.ExitCode != 0)
                     {
                         err = (err ?? "").Trim();
@@ -237,11 +246,49 @@ namespace OsuFilterSync
         {
             string t = line.Trim();
             if (t.Length == 0 || t.StartsWith("//", StringComparison.Ordinal)) return null;
-            string[] f = line.Split(',');
+            string lead = line.Substring(0, line.Length - line.TrimStart().Length);
+            string[] f = t.Split(',');
             if (f.Length < 2) return null;
             string kind = f[0].Trim();
-            bool isBreak = kind == "2" || string.Equals(kind, "Break", StringComparison.OrdinalIgnoreCase);
-            bool isVisual = kind == "0" || kind == "1" || string.Equals(kind, "Video", StringComparison.OrdinalIgnoreCase);
+            string low = kind.ToLowerInvariant();
+            // 故事板 Animation：Animation,layer,origin,"file",x,y,frameCount,frameDelay,loop
+            if (low == "animation")
+            {
+                if (f.Length < 9) return null;
+                double fd;
+                if (double.TryParse(f[7].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out fd))
+                    f[7] = ScaleTimeValue(fd, rate);
+                return lead + string.Join(",", f);
+            }
+            // 故事板命令：F/M/S/V/R/C/P 含起止时间；L 含起始时间；T 含触发起止时间
+            if (low.Length == 1 && (low == "f" || low == "m" || low == "s" || low == "v" || low == "r" || low == "c" || low == "p"))
+            {
+                if (f.Length < 3) return null;
+                f[1] = ScaleTimeText(f[1], rate);
+                f[2] = ScaleTimeText(f[2], rate);
+                return lead + string.Join(",", f);
+            }
+            if (low == "l")
+            {
+                if (f.Length < 2) return null;
+                f[1] = ScaleTimeText(f[1], rate);
+                return lead + string.Join(",", f);
+            }
+            if (low == "t")
+            {
+                if (f.Length < 4) return null;
+                f[2] = ScaleTimeText(f[2], rate);
+                f[3] = ScaleTimeText(f[3], rate);
+                return lead + string.Join(",", f);
+            }
+            // 采样事件：5,time,"file",volume 或 Sample,time,"file",volume
+            if (kind == "5" || low == "sample")
+            {
+                f[1] = ScaleTimeText(f[1], rate);
+                return lead + string.Join(",", f);
+            }
+            bool isBreak = kind == "2" || low == "break";
+            bool isVisual = kind == "0" || kind == "1" || low == "video";
             if (!isBreak && !isVisual) return null;
             double tm;
             if (!double.TryParse(f[1].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out tm)) return null;
@@ -252,7 +299,21 @@ namespace OsuFilterSync
                 if (double.TryParse(f[2].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out te))
                     f[2] = Math.Round(te / rate, MidpointRounding.AwayFromZero).ToString("0", CultureInfo.InvariantCulture);
             }
-            return string.Join(",", f);
+            return lead + string.Join(",", f);
+        }
+
+        private static string ScaleTimeText(string s, double rate)
+        {
+            double tm;
+            if (!double.TryParse((s ?? "").Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out tm)) return s;
+            return ScaleTimeValue(tm, rate);
+        }
+
+        private static string ScaleTimeValue(double ms, double rate)
+        {
+            double nv = ms / rate;
+            if (Math.Abs(nv - Math.Round(nv)) < 1e-6) return Math.Round(nv).ToString("0", CultureInfo.InvariantCulture);
+            return nv.ToString("0.###", CultureInfo.InvariantCulture);
         }
 
         // 返回：0=已生成；1=目标已存在跳过；2=无音频信息跳过；3=无需生成跳过；-1=失败

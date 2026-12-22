@@ -1,4 +1,4 @@
-﻿param([switch]$Release)
+param([switch]$Release)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -45,6 +45,16 @@ if ($Release) {
         foreach ($f in $hkFiles) { Copy-Item -LiteralPath (Join-Path $hkSrc $f) -Destination $hkDst }
     } else {
         Write-Host "警告: hook 文件不完整，发布包未包含 hook\"
+    }
+    $ndSrc = Join-Path $root 'node'
+    if (Test-Path -LiteralPath (Join-Path $ndSrc 'node.exe')) {
+        $ndDst = Join-Path $dist 'node'
+        New-Item -ItemType Directory -Path $ndDst | Out-Null
+        Copy-Item -LiteralPath (Join-Path $ndSrc 'node.exe') -Destination $ndDst
+        $ndLic = Join-Path $ndSrc 'LICENSE.txt'
+        if (Test-Path -LiteralPath $ndLic) { Copy-Item -LiteralPath $ndLic -Destination $ndDst }
+    } else {
+        Write-Host "警告: 缺少便携 node，发布包未包含 node\"
     }
     if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
     Add-Type -AssemblyName System.IO.Compression.FileSystem

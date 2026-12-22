@@ -30,6 +30,7 @@
 /analyzer/node_modules/
 
 # hook 构建产物 / 沙箱 / 实验残留
+/node/
 /hook/osu_sandbox/
 /hook/hook_run/
 /hook/patcher_libs/
@@ -54,3 +55,4 @@
 *.user
 Thumbs.db
 .DS_Store
+test_event_osu/

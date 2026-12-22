@@ -41,7 +41,7 @@
 
 - Windows，.NET Framework 4.5 以上（exe 自带，无需安装）。
 - osu! stable（实时筛选/当前选中谱面按 2026-12 的混淆程序集适配；不支持 lazer）。
-- 星数/键型/估算难度需要 **Node.js** 且同目录有 `analyzer\js\`（见下）与 `0Harmony.dll` 等 hook 文件（Release 包已附带）。
+- 星数/键型/估算难度需要 **Node.js** 且同目录有 `analyzer\js\`（见下）与 `0Harmony.dll` 等 hook 文件（Release 包已附带便携 `node\node.exe`）。
 - 倍速功能与段位合成需要 **ffmpeg**（PATH 或环境变量 `FFMPEG_PATH`）。
 
 ### 分析器依赖（`analyzer/js/`）

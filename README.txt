@@ -58,20 +58,20 @@ osu_filter_sync — 游戏内实时筛选与转化 → 收藏夹
 - Windows，.NET Framework 4.5 以上（自带 exe，无需安装）。
 - osu! stable（实时筛选/当前选中谱面按本机 2026-12 版 osu! stable 的混淆程序集适配；不支持 lazer；
   游戏更新后 hook 可能失效，需重新适配，此时请用收藏夹方式并反馈）。
-- 把「osu! 目录」指向含 Songs、collection.db、osu!.db、osu!.exe 的文件夹（默认 D:\osu!\osu!）。
-- 星数/主键型/估算难度列需要 Node.js（已装 PATH）且同目录有 analyzer\ 文件夹（随包附带）。
-  不装 Node 也能用 LN 占比、搜索、实时筛选、当前选中谱面、转化与收藏夹（只是不能按星数/键型/难度筛选）。
+- 把「osu! 目录」指向含 Songs、collection.db、osu!.db、osu!.exe 的文件夹（默认留空，首次请点「浏览…」选择）。
+- 星数/主键型/估算难度列需要 Node.js：发布包已随附便携版 node\node.exe，无需单独安装；同时需要同目录的 analyzer\ 文件夹（随包附带）。
+  没有 Node 时也能用 LN 占比、搜索、实时筛选、当前选中谱面、转化与收藏夹（只是不能按星数/键型/难度筛选）。
 - 实时筛选需要同目录的 hook\ 文件夹（inject.exe、osu_coll_hook.dll、0Harmony.dll，随包附带）。
 - 倍速谱面与段位合成需要 ffmpeg（PATH 中的 ffmpeg 或环境变量 FFMPEG_PATH 指定的 ffmpeg.exe）。
 
 使用步骤
 --------
-1. 双击 osu_filter_sync.exe。第一次会定位 osu! 目录（如不对点「浏览…」选择）。
+1. 双击 osu_filter_sync.exe。第一次 osu! 目录为空，点「浏览…」选择 osu! 目录（如 D:\osu!\osu!）。
    osu! 正在运行时也可以扫描；写入收藏夹前需要先完全退出 osu!（收藏夹方式会阻止并提示）。
 2. 点「扫描谱面」：扫描 Songs 下所有 .osu（只统计 osu!mania 难度 Mode=3，按 MD5 去重）。
    默认条件：全部不限（LN 占比不默认筛选）；改条件后列表即时刷新。
-3. 需要按星数/主键型/难度筛选时，先点「分析当前列表（Mixed）」（会调用 analyzer\ 里的 Node
-   分析器，分析当前列表里的谱面；结果缓存到同目录 analyzer_cache.tsv，下次秒开）。
+3. 需要按星数/主键型/难度筛选时，先点「分析当前列表（Mixed）」（会调用随包 node\ 里的 Node
+   与分析器 analyzer\，分析当前列表里的谱面；结果缓存到同目录 analyzer_cache.tsv，下次秒开）。
 4. 设条件：
    - LN 占比：直接在「LN 占比」行设上下限（如 不限 ≤ 10%、≥ 10% 等；没有单独的筛选勾选框）。
      LN 占比 =（长条 type128 + 滑条 type2）÷ 总物件数，按四舍五入（AwayFromZero）显示为 1% 精度，

@@ -47,21 +47,16 @@ namespace OsuFilterSync
                 {
                     if (p == null) { error = "无法启动 ffmpeg"; return -1; }
                     System.Threading.Tasks.Task<string> errTask = p.StandardError.ReadToEndAsync();
-                    long bytes = 0;
-                    byte[] buf = new byte[65536];
-                    Stream os = p.StandardOutput.BaseStream;
-                    while (true)
-                    {
-                        int n = os.Read(buf, 0, buf.Length);
-                        if (n <= 0) break;
-                        bytes += n;
-                    }
+                    System.IO.MemoryStream outMs = new System.IO.MemoryStream();
+                    System.Threading.Tasks.Task outTask = p.StandardOutput.BaseStream.CopyToAsync(outMs);
                     if (!p.WaitForExit(180000))
                     {
                         try { p.Kill(); } catch { }
                         error = "读取音频时长超时";
                         return -1;
                     }
+                    try { outTask.Wait(5000); } catch { }
+                    long bytes = outMs.Length;
                     if (p.ExitCode != 0)
                     {
                         string e2 = "";
@@ -874,7 +869,7 @@ namespace OsuFilterSync
             string tmpDir = null;
             if (unify)
             {
-                tmpDir = Path.Combine(Path.GetTempPath(), "osu_fsync_dan_" + Guid.NewGuid().ToString("N"));
+            tmpDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "tmp_dan_" + Guid.NewGuid().ToString("N"));
                 try { Directory.CreateDirectory(tmpDir); }
                 catch (Exception ex) { o.Errors.Add("创建临时目录失败：" + ex.Message); return o; }
             }

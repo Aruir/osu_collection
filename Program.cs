@@ -256,11 +256,46 @@ namespace OsuFilterSync
         public static string ScriptPath { get { return Path.Combine(AnalyzerDir, "analyze_batch.mjs"); } }
         public static string CachePath { get { return Path.Combine(BaseDir, "analyzer_cache.tsv"); } }
 
+        public static string NodePath
+        {
+            get
+            {
+                try
+                {
+                    string[] cand = new string[] {
+                        Path.Combine(BaseDir, "node", "node.exe"),
+                        Path.Combine(BaseDir, "node.exe"),
+                        Path.Combine(AnalyzerDir, "node.exe"),
+                        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "nodejs", "node.exe"),
+                        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe")
+                    };
+                    for (int i = 0; i < cand.Length; i++)
+                        if (File.Exists(cand[i])) return cand[i];
+                    string path = Environment.GetEnvironmentVariable("PATH") ?? "";
+                    string[] dirs = path.Split(';');
+                    for (int i = 0; i < dirs.Length; i++)
+                    {
+                        string d = (dirs[i] ?? "").Trim().Trim('"');
+                        if (d.Length == 0) continue;
+                        try
+                        {
+                            string exe = Path.Combine(d, "node.exe");
+                            if (File.Exists(exe)) return exe;
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
+                return null;
+            }
+        }
+
         public static bool Available(out string why)
         {
             why = "";
             if (!File.Exists(ScriptPath)) { why = "缺少分析器脚本：" + ScriptPath; return false; }
             if (!Directory.Exists(Path.Combine(AnalyzerDir, "node_modules"))) { why = "缺少分析器依赖（node_modules）：" + Path.Combine(AnalyzerDir, "node_modules"); return false; }
+            if (NodePath == null) { why = "未找到 Node.js：请把便携版 node.exe 放到程序目录的 node\\ 文件夹，或安装 Node.js 并加入 PATH。"; return false; }
             return true;
         }
 
@@ -384,9 +419,9 @@ namespace OsuFilterSync
             string why = "";
             if (!Available(out why))
             {
-                throw new InvalidOperationException(why + "\n请确认工具目录下有 analyzer 子文件夹（含 analyze_batch.mjs 和 node_modules），并且已安装 Node.js（node 在 PATH 中）。");
+                throw new InvalidOperationException(why);
             }
-            string manifest = Path.Combine(AnalyzerDir, "osu_mfs_manifest_" + Process.GetCurrentProcess().Id + ".txt");
+            string manifest = Path.Combine(BaseDir, "analyzer_manifest_" + Process.GetCurrentProcess().Id + ".txt");
             StringBuilder mb = new StringBuilder();
             for (int i = 0; i < todo.Count; i++) mb.AppendLine(todo[i].FullPath ?? "");
             File.WriteAllText(manifest, mb.ToString(), new UTF8Encoding(false));
@@ -394,7 +429,7 @@ namespace OsuFilterSync
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = "node";
+                psi.FileName = NodePath ?? "node";
                 psi.Arguments = "\"" + ScriptPath + "\" \"" + manifest + "\"";
                 psi.WorkingDirectory = AnalyzerDir;
                 psi.UseShellExecute = false;
@@ -403,8 +438,9 @@ namespace OsuFilterSync
                 psi.RedirectStandardError = true;
                 psi.StandardOutputEncoding = new UTF8Encoding(false);
                 psi.StandardErrorEncoding = new UTF8Encoding(false);
-                p = Process.Start(psi);
-                if (p == null) throw new InvalidOperationException("无法启动 node（请确认已安装 Node.js 并已加入 PATH）。");
+                try { p = Process.Start(psi); }
+                catch (Exception ex) { throw new InvalidOperationException("无法启动分析器 node.exe（" + psi.FileName + "）：" + ex.Message); }
+                if (p == null) throw new InvalidOperationException("无法启动分析器 node.exe（" + psi.FileName + "）。");
                 StringBuilder errBuf = new StringBuilder();
                 p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e)
                 {
@@ -880,7 +916,7 @@ namespace OsuFilterSync
     {
         public static string LastError;
 
-        [ComImport, Guid("d57c7288-d4ad-4768-be02-9d969532d960"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        [ComImport, Guid("42f85136-db7e-439c-85f1-e4075d135fc8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         private interface IFileDialog
         {
             [PreserveSig] int Show(IntPtr hwndOwner);
@@ -893,7 +929,10 @@ namespace OsuFilterSync
             [PreserveSig] int GetOptions(out uint fos);
             [PreserveSig] int SetDefaultFolder(IShellItem psi);
             [PreserveSig] int SetFolder(IShellItem psi);
+            [PreserveSig] int GetFolder(out IShellItem ppsi);
+            [PreserveSig] int GetCurrentSelection(out IShellItem ppsi);
             [PreserveSig] int SetFileName([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+            [PreserveSig] int GetFileName([MarshalAs(UnmanagedType.LPWStr)] out string pszName);
             [PreserveSig] int SetTitle([MarshalAs(UnmanagedType.LPWStr)] string pszTitle);
             [PreserveSig] int SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string pszText);
             [PreserveSig] int SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string pszLabel);
@@ -945,7 +984,8 @@ namespace OsuFilterSync
                     int hrOpt = dlg.GetOptions(out opts);
                     if (hrOpt != 0) { LastError = "GetOptions hr=0x" + hrOpt.ToString("X8"); return null; }
                     step = "SetOptions";
-                    dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST);
+                    int hrSetOpt = dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST);
+                    if (hrSetOpt != 0) { LastError = "SetOptions hr=0x" + hrSetOpt.ToString("X8"); return null; }
                     step = "SetTitle";
                     if (!string.IsNullOrEmpty(title)) dlg.SetTitle(title);
                     if (!string.IsNullOrEmpty(initialDir) && Directory.Exists(initialDir))
@@ -965,7 +1005,8 @@ namespace OsuFilterSync
                     if (hr != 0) { LastError = "Show hr=0x" + hr.ToString("X8"); return null; }
                     step = "GetResult";
                     IShellItem item;
-                    if (dlg.GetResult(out item) != 0 || item == null) return "";
+                    int hrRes = dlg.GetResult(out item);
+                    if (hrRes != 0 || item == null) { LastError = "GetResult hr=0x" + hrRes.ToString("X8"); return null; }
                     step = "GetDisplayName";
                     IntPtr psz;
                     if (item.GetDisplayName(SIGDN_FILESYSPATH, out psz) != 0 || psz == IntPtr.Zero) return null;
@@ -1194,7 +1235,10 @@ namespace OsuFilterSync
             if (parts.Length > 1) ln = parts[1].Trim();
         }
 
-        private static readonly string[] Greek = new string[] { "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa" };
+        private static readonly string[] GreekWords = new string[] {
+            "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa",
+            "lambda", "mu", "nu", "xi", "omicron", "pi", "rho"
+        };
 
         private static bool TryParseBase(string s, out double value)
         {
@@ -1206,23 +1250,36 @@ namespace OsuFilterSync
             if (TryMatchWordNum(u, "reform", out m)) { value = int.Parse(m, CultureInfo.InvariantCulture); return true; }
             if (TryMatchWordNum(u, "rework", out m)) { value = int.Parse(m, CultureInfo.InvariantCulture); return true; }
             if (TryMatchWordNum(u, "regular", out m)) { value = int.Parse(m, CultureInfo.InvariantCulture); return true; }
-            if (u == "finish" || u == "stellium") { value = 10; return true; }
-            for (int i = 0; i < Greek.Length; i++)
+            if (TryMatchWordNum(u, "level", out m)) { value = int.Parse(m, CultureInfo.InvariantCulture); return true; }
+            if (TryMatchWordNum(u, "wild", out m)) { value = 7 + int.Parse(m, CultureInfo.InvariantCulture); return true; }
+            if (u.StartsWith("regular", StringComparison.Ordinal))
             {
-                if (u == Greek[i]) { value = 11 + i; return true; }
-                if (u.StartsWith(Greek[i], StringComparison.Ordinal))
+                if (Regex.IsMatch(u, @"\bgamma\b")) { value = 11; return true; }
+                if (Regex.IsMatch(u, @"\bazimuth\b")) { value = 12; return true; }
+                if (Regex.IsMatch(u, @"\bzenith\b")) { value = 13; return true; }
+                if (Regex.IsMatch(u, @"\bstellium\b")) { value = 14; return true; }
+            }
+            if (Regex.IsMatch(u, @"\blevel\s+xi\b")) { value = 11; return true; }
+            if (Regex.IsMatch(u, @"\blevel\s+v\b")) { value = 12; return true; }
+            Match lnm = Regex.Match(u, @"\bln\s*(\d+)\b");
+            if (lnm.Success) { value = double.Parse(lnm.Groups[1].Value, CultureInfo.InvariantCulture); return true; }
+            for (int i = 0; i < GreekWords.Length; i++)
+            {
+                string w = GreekWords[i];
+                if (u == w || Regex.IsMatch(u, @"\b" + w + @"\b"))
                 {
-                    string rest = u.Substring(Greek[i].Length).Trim();
-                    int n;
-                    if (rest.Length > 0 && int.TryParse(rest, NumberStyles.Integer, CultureInfo.InvariantCulture, out n) && n >= 1)
-                    {
-                        value = 11 + i + (n - 1);
-                        return true;
-                    }
+                    value = 11 + i;
+                    return true;
                 }
             }
             double d;
             if (double.TryParse(u, NumberStyles.Float, CultureInfo.InvariantCulture, out d)) { value = d; return true; }
+            // 6K 表的日文/中文段位名：地=10、天=11、玄=12、虚=13、终=14
+            if (u.Contains("地")) { value = 10; return true; }
+            if (u.Contains("天")) { value = 11; return true; }
+            if (u.Contains("玄")) { value = 12; return true; }
+            if (u.Contains("虚")) { value = 13; return true; }
+            if (u.Contains("终") || u.Contains("終")) { value = 14; return true; }
             return false;
         }
 
@@ -1285,6 +1342,16 @@ namespace OsuFilterSync
             double extra = 0;
             if (s.StartsWith("<", StringComparison.Ordinal)) { extra = -0.05; s = s.Substring(1).Trim(); }
             s = Regex.Replace(s, @"^ln\s*", "");
+            // 各键数 LN 表的专有基础名（LN Terra..Finish、LN Gamma..Stellium）
+            s = Regex.Replace(s, @"\bterra\b", "10");
+            s = Regex.Replace(s, @"\bcelestial\b", "11");
+            s = Regex.Replace(s, @"\bmystery\b", "12");
+            s = Regex.Replace(s, @"\bnihility\b", "13");
+            s = Regex.Replace(s, @"\bfinish\b", "14");
+            s = Regex.Replace(s, @"\bgamma\b", "11");
+            s = Regex.Replace(s, @"\bazimuth\b", "12");
+            s = Regex.Replace(s, @"\bzenith\b", "13");
+            s = Regex.Replace(s, @"\bstellium\b", "14");
             double v;
             if (!TryParseTiered(s, out v)) return false;
             value = v + extra;
@@ -1956,7 +2023,7 @@ namespace OsuFilterSync
             Controls.Add(sub);
 
             Controls.Add(MakeLabel("lblPath", "osu! 目录：", 18, 86, true));
-            txtPath = MakeTextBox("txtPath", 86, 82, 774, GuessOsuDir());
+            txtPath = MakeTextBox("txtPath", 86, 82, 774, "");
             Controls.Add(txtPath);
             btnBrowse = MakeButton("btnBrowse", "浏览…", 868, 80, 134, 30);
             Controls.Add(btnBrowse);
@@ -2137,27 +2204,6 @@ namespace OsuFilterSync
 
             timer = new System.Windows.Forms.Timer();
             timer.Interval = 1000;
-        }
-
-        private static string GuessOsuDir()
-        {
-            string[] cands = new string[] { @"D:\osu!\osu!", Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "osu!") };
-            for (int i = 0; i < cands.Length; i++)
-            {
-                try { if (Directory.Exists(Path.Combine(cands[i], "Songs"))) return cands[i]; } catch { }
-            }
-            try
-            {
-                Process[] ps = Process.GetProcessesByName("osu!");
-                for (int i = 0; i < ps.Length; i++)
-                {
-                    try { string f = ps[i].MainModule.FileName; ps[i].Dispose(); return Path.GetDirectoryName(f); }
-                    catch { }
-                    ps[i].Dispose();
-                }
-            }
-            catch { }
-            return @"D:\osu!\osu!";
         }
 
         private void WireEvents()

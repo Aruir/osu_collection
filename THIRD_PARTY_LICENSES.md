@@ -51,8 +51,8 @@ SOFTWARE.
 
 发布包内的 `0Harmony.dll` 为该 MIT 许可下的二进制；请保留其许可声明。
 
-## 外部运行依赖（不随本仓库分发）
+## 外部运行依赖
 
 - **osu! stable**：https://osu.ppy.sh/ （本软件仅读取其目录与进程，不包含其代码）
-- **Node.js**：分析功能需要（MIT 等许可）。
+- **Node.js**：分析功能需要（MIT 等许可）。Release 包内附带便携版 `node\node.exe`（许可文本见 `node\LICENSE.txt`），源码仓库不含该二进制。
 - **ffmpeg**：倍速功能需要（按其构建可选 LGPL/GPL 许可；本项目仅通过命令行调用，未分发二进制）。
