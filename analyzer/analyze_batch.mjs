@@ -16,6 +16,18 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const b64 = (s) => Buffer.from(String(s ?? ""), "utf8").toString("base64");
 
+// 个别谱面（Aspire 类 / 损坏文件）把物件放到几亿～二十亿毫秒。分析器有按总时长分配的数组，
+// 会耗尽内存让整个进程崩溃，连累同一批的其它谱面，所以先挡掉。
+const MAX_CHART_MS = 6 * 60 * 60 * 1000;
+function assertDuration(rawText) {
+  const at = rawText.indexOf("[HitObjects]");
+  if (at < 0) return;
+  for (const line of rawText.slice(at).split("\n")) {
+    const f = line.split(",", 6);
+    if (Number(f[2]) > MAX_CHART_MS || Number.parseInt(f[5], 10) > MAX_CHART_MS) throw new Error("谱面时长超过 6 小时，已跳过");
+  }
+}
+
 const EST_OPTIONS = {
   speedRate: 1,
   odFlag: null,
@@ -44,7 +56,16 @@ if (!isMainThread) {
     const buf = fs.readFileSync(p);
     const md5 = crypto.createHash("md5").update(buf).digest("hex");
     const rawText = buf.toString("utf8").replace(/^\uFEFF/, "");
-    const r = await runAnalysisPipeline({ rawText, estimatorAlgorithm: "Mixed", options: { ...EST_OPTIONS } });
+    assertDuration(rawText);
+    // Etterna / Interlude 的结果只用于 4K 的 Companella 后处理，其它键数算了也用不上；
+    // 4K 用的是 companellaEtternaVersion 那一份，主版本只在它失败时才需要（见下方回退）。
+    const is4K = /^\s*CircleSize\s*:\s*4(\.0*)?\s*$/m.test(rawText);
+    const run = (extra) => runAnalysisPipeline({ rawText, estimatorAlgorithm: "Mixed", options: { ...EST_OPTIONS, ...extra } });
+    let r = await run({ withEtterna: false, withInterlude: is4K });
+    if (r.rework && Number(r.rework.columnCount) === 4 && r.rework.mixedCompanellaPlan
+      && !(is4K && r.companellaEttResult && r.companellaEttResult.values)) {
+      r = await run({});
+    }
     const rw = r.rework || {};
     let estDiff = String(rw.estDiff ?? "");
     let numeric = rw.numericDifficulty ?? null;
@@ -207,11 +228,13 @@ if (!isMainThread) {
     process.exit(0);
   }
   const cpus = typeof os.availableParallelism === "function" ? os.availableParallelism() : os.cpus().length;
-  const nWorkers = Math.max(1, Math.min(8, Math.min(total, cpus)));
+  const envWorkers = Number(process.env.OSU_FILTER_ANALYZE_WORKERS); // 后台分析用更少的线程
+  const byMemory = Math.max(2, Math.floor(os.freemem() / 2 / (400 * 1024 * 1024))); // 每个线程约占 400MB，最多用掉一半空闲内存
+  const nWorkers = Math.max(1, Math.min(byMemory, envWorkers > 0 ? envWorkers : Math.max(1, Math.min(16, cpus - 1)), total, cpus));
   const envTimeout = Number(process.env.OSU_FILTER_ANALYZE_MAP_TIMEOUT_MS);
   const MAP_TIMEOUT_MS = envTimeout > 0 ? envTimeout : 180000;
   const envRecycle = Number(process.env.OSU_FILTER_ANALYZE_WORKER_RECYCLE);
-  const RECYCLE_EVERY = envRecycle > 0 ? envRecycle : 50;
+  const RECYCLE_EVERY = envRecycle > 0 ? envRecycle : 300; // 冷启动很贵；实测单线程连续 240 张内存稳定不增长
   let cursor = 0;
   let done = 0;
   let lastProg = 0;

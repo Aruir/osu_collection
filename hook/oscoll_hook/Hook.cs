@@ -103,20 +103,32 @@ public static class OsuCollHook
         catch (Exception e) { LogOnce("schedule error " + e.Message); }
     }
 
+    static void SetPaths(string filter)
+    {
+        string dir = Path.GetDirectoryName(filter);
+        if (!string.IsNullOrEmpty(dir)) { logPath = Path.Combine(dir, "hook_log.txt"); dataDir = dir; selectedPath = Path.Combine(dir, "selected.txt"); statePath = Path.Combine(dir, "game_state.txt"); }
+        filterPath = filter;
+    }
+
     public static int Initialize(string arg)
     {
         if (System.Threading.Interlocked.Exchange(ref inited, 1) == 1)
         {
-            Log("already initialized, skip");
+            // 主程序换了文件夹（或重启）后再次注入：不重复打补丁，只改用新的数据目录
+            if (!string.IsNullOrEmpty(arg) && !string.Equals(arg, filterPath, StringComparison.OrdinalIgnoreCase))
+            {
+                SetPaths(arg);
+                Log("== already initialized, switched to " + arg);
+                lastStamp = lastLen = -1;
+            }
+            else Log("already initialized, skip");
             return 0;
         }
         try
         {
             if (!string.IsNullOrEmpty(arg))
             {
-                filterPath = arg;
-                string dir = Path.GetDirectoryName(filterPath);
-                if (!string.IsNullOrEmpty(dir)) { logPath = Path.Combine(dir, "hook_log.txt"); dataDir = dir; selectedPath = Path.Combine(dir, "selected.txt"); statePath = Path.Combine(dir, "game_state.txt"); }
+                SetPaths(arg);
             }
             Log("== osu_coll_hook init pid=" + Process.GetCurrentProcess().Id + " filter=" + filterPath + " arg=" + arg);
             AppDomain.CurrentDomain.AssemblyResolve += Resolve;
@@ -317,10 +329,20 @@ public static class OsuCollHook
                 case OperandType.InlineI8: case OperandType.InlineR: size = 8; break;
                 default: size = 0; break;
             }
-            if (op.OperandType == OperandType.InlineString && i + 4 <= il.Length) tok = BitConverter.ToInt32(il, i);
+            if ((op.OperandType == OperandType.InlineString || op.OperandType == OperandType.InlineField || op.OperandType == OperandType.InlineMethod) && i + 4 <= il.Length) tok = BitConverter.ToInt32(il, i);
             i += size;
             list.Add(new Ins { Op = op, Token = tok });
         }
+        return list;
+    }
+
+    // 方法里访问静态字段、调用方法的指令和元数据标记（CursorTracker 统计引用次数用）
+    static List<KeyValuePair<OpCode, int>> FieldAndCallTokens(MethodBase m)
+    {
+        var list = new List<KeyValuePair<OpCode, int>>();
+        foreach (var i in ReadIns(m))
+            if (i.Op == OpCodes.Ldsfld || i.Op == OpCodes.Ldsflda || i.Op == OpCodes.Call || i.Op == OpCodes.Callvirt)
+                list.Add(new KeyValuePair<OpCode, int>(i.Op, i.Token));
         return list;
     }
 
@@ -485,6 +507,7 @@ public static class OsuCollHook
 
             patched = true;
             Log("ALL PATCHED");
+            CursorTracker.Start(() => lastStatePlaying, Log, FieldAndCallTokens);
         }
         catch (Exception e) { Log("Work FATAL " + e); }
     }

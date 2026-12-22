@@ -1,0 +1,18 @@
+[
+    {
+        "uniqueID": "port",
+        "type": "number",
+        "title": "接口端口",
+        "description": "要和 osu_filter_sync 目录里 overlay.ini 的 port 一致。",
+        "options": [],
+        "value": 24151
+    },
+    {
+        "uniqueID": "showHint",
+        "type": "checkbox",
+        "title": "面板关闭时显示小提示条",
+        "description": "关闭后，面板没打开时画面上什么都不显示。",
+        "options": [],
+        "value": true
+    }
+]

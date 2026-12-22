@@ -263,9 +263,10 @@ namespace OsuFilterSync
             // 故事板命令：F/M/S/V/R/C/P 含起止时间；L 含起始时间；T 含触发起止时间
             if (low.Length == 1 && (low == "f" || low == "m" || low == "s" || low == "v" || low == "r" || low == "c" || low == "p"))
             {
-                if (f.Length < 3) return null;
-                f[1] = ScaleTimeText(f[1], rate);
+                // 格式：F,缓动,开始,结束,…（结束时间可以为空）；f[1] 是缓动编号，不能缩放
+                if (f.Length < 4) return null;
                 f[2] = ScaleTimeText(f[2], rate);
+                f[3] = ScaleTimeText(f[3], rate);
                 return lead + string.Join(",", f);
             }
             if (low == "l")
