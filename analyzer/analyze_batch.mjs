@@ -208,10 +208,13 @@ if (!isMainThread) {
   }
   const cpus = typeof os.availableParallelism === "function" ? os.availableParallelism() : os.cpus().length;
   const nWorkers = Math.max(1, Math.min(8, Math.min(total, cpus)));
+  const envTimeout = Number(process.env.OSU_FILTER_ANALYZE_MAP_TIMEOUT_MS);
+  const MAP_TIMEOUT_MS = envTimeout > 0 ? envTimeout : 180000;
   let cursor = 0;
   let done = 0;
-  let exited = 0;
   let lastProg = 0;
+  let finished = false;
+  const workers = new Map();
   const emitProgress = (force) => {
     const now = Date.now();
     if (force || now - lastProg >= 200) {
@@ -219,24 +222,41 @@ if (!isMainThread) {
       out("P\t" + done + "\t" + total);
     }
   };
-  const dispatch = (w) => {
-    if (cursor < files.length) {
-      const i = cursor++;
-      w.postMessage({ path: files[i], idx: i });
-    } else {
-      w.postMessage({ path: null, idx: -1 });
+  const finish = () => {
+    if (finished || done < total) return;
+    finished = true;
+    clearInterval(watchdog);
+    for (const [w, st] of workers) {
+      st.dead = true;
+      try { w.terminate(); } catch (e) { }
     }
+    workers.clear();
+    process.stdout.write("D\t" + done + "\t" + total + "\n", () => process.exit(0));
   };
-  for (let wi = 0; wi < nWorkers; wi++) {
+  const handleWorkerFailure = (w, reason) => {
+    const st = workers.get(w);
+    if (!st || st.dead) return;
+    st.dead = true;
+    workers.delete(w);
+    if (st.busy) {
+      st.busy = false;
+      done++;
+      out("E\t" + b64(st.path) + "\t" + b64(reason));
+      emitProgress(false);
+    }
+    try { w.terminate(); } catch (e) { }
+    if (finished) return;
+    if (done >= total) { finish(); return; }
+    if (cursor < files.length) spawn();
+  };
+  const spawn = () => {
     const w = new Worker(__filename);
-    let started = false;
+    const st = { w, busy: false, path: "", started: 0, dead: false };
+    workers.set(w, st);
     w.on("message", (msg) => {
-      if (!msg) return;
+      if (!msg || st.dead) return;
       if (msg.type === "ready") {
-        if (!started) {
-          started = true;
-          dispatch(w);
-        }
+        if (!st.busy) dispatch(w);
         return;
       }
       if (msg.type === "result") {
@@ -246,19 +266,41 @@ if (!isMainThread) {
       } else if (msg.type === "error") {
         out("E\t" + b64(msg.path) + "\t" + b64(msg.message || "unknown error"));
       }
-      done++;
-      emitProgress(false);
+      if (st.busy) {
+        st.busy = false;
+        done++;
+        emitProgress(false);
+      }
       dispatch(w);
+      finish();
     });
     w.on("error", (err) => {
-      out("E\t" + b64("worker") + "\t" + b64(String(err && err.message ? err.message : err)));
+      handleWorkerFailure(w, "worker error: " + String(err && err.message ? err.message : err));
     });
     w.on("exit", () => {
-      exited++;
-      if (exited >= nWorkers) {
-        emitProgress(true);
-        out("D\t" + done + "\t" + total);
-      }
+      handleWorkerFailure(w, "worker exited unexpectedly");
     });
-  }
+  };
+  const dispatch = (w) => {
+    const st = workers.get(w);
+    if (!st || st.dead || finished) return;
+    if (cursor < files.length) {
+      const i = cursor++;
+      st.busy = true;
+      st.path = files[i];
+      st.started = Date.now();
+      w.postMessage({ path: files[i], idx: i });
+    } else {
+      st.busy = false;
+    }
+  };
+  const watchdog = setInterval(() => {
+    const now = Date.now();
+    for (const [w, st] of [...workers]) {
+      if (st.busy && now - st.started > MAP_TIMEOUT_MS) {
+        handleWorkerFailure(w, "analysis timeout after " + Math.round(MAP_TIMEOUT_MS / 1000) + "s");
+      }
+    }
+  }, 1000);
+  for (let wi = 0; wi < nWorkers; wi++) spawn();
 }

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -393,6 +393,148 @@ namespace OsuFilterSync
             catch { }
         }
 
+        private static bool RunBatch(List<BeatmapInfo> todo, List<int> pending, int[] status, AnalyzeOutcome o, BackgroundWorker worker)
+        {
+            StringBuilder mb = new StringBuilder();
+            Dictionary<string, int> pathToGlobal = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (int k = 0; k < pending.Count; k++)
+            {
+                int gi = pending[k];
+                string path = todo[gi].FullPath ?? "";
+                mb.AppendLine(path);
+                pathToGlobal[path] = gi;
+                try { pathToGlobal[Scanner.LongPath(path)] = gi; } catch { }
+            }
+            string manifest = Path.Combine(BaseDir, "analyzer_manifest_" + Process.GetCurrentProcess().Id + ".txt");
+            File.WriteAllText(manifest, mb.ToString(), new UTF8Encoding(false));
+            Process p = null;
+            int reported = 0;
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = NodePath ?? "node";
+                psi.Arguments = "\"" + ScriptPath + "\" \"" + manifest + "\"";
+                psi.WorkingDirectory = AnalyzerDir;
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                psi.StandardOutputEncoding = new UTF8Encoding(false);
+                psi.StandardErrorEncoding = new UTF8Encoding(false);
+                try { p = Process.Start(psi); }
+                catch (Exception ex) { throw new InvalidOperationException("无法启动分析器 node.exe（" + psi.FileName + "）：" + ex.Message); }
+                if (p == null) throw new InvalidOperationException("无法启动分析器 node.exe（" + psi.FileName + "）。");
+                StringBuilder errBuf = new StringBuilder();
+                p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e)
+                {
+                    if (e.Data == null) return;
+                    lock (errBuf) { if (errBuf.Length < 4000) errBuf.AppendLine(e.Data); }
+                };
+                p.BeginErrorReadLine();
+                object lineLock = new object();
+                DateTime lastData = DateTime.UtcNow;
+                p.OutputDataReceived += delegate(object s, DataReceivedEventArgs e)
+                {
+                    if (e.Data == null) return;
+                    lock (lineLock)
+                    {
+                        lastData = DateTime.UtcNow;
+                        string[] f = e.Data.Split('\t');
+                        if (f.Length == 0) return;
+                        if (f[0] == "P" && f.Length >= 3)
+                        {
+                            int d1, t1;
+                            int.TryParse(f[1], out d1);
+                            int.TryParse(f[2], out t1);
+                            if (worker != null && t1 > 0)
+                            {
+                                int processed = o.Done + o.Failed;
+                                int pct = (int)((long)processed * 100 / Math.Max(1, o.Total));
+                                if (pct > 100) pct = 100;
+                                worker.ReportProgress(pct, string.Format("正在分析（Mixed） {0} / {1}", processed, o.Total));
+                            }
+                        }
+                        else if (f[0] == "R" && f.Length >= 9)
+                        {
+                            int local;
+                            if (!int.TryParse(f[1], out local) || local < 0 || local >= pending.Count) return;
+                            int gi = pending[local];
+                            if (status[gi] != 0) return;
+                            string md5 = f[2].ToLowerInvariant();
+                            double st;
+                            if (!double.TryParse(f[3], NumberStyles.Float, CultureInfo.InvariantCulture, out st)) return;
+                            int pc;
+                            int.TryParse(f[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out pc);
+                            AnalyzerItem it = new AnalyzerItem();
+                            it.Star = st;
+                            it.Pct = pc;
+                            it.Actual = Dec(f[5]);
+                            it.Category = Dec(f[6]);
+                            it.ModeTag = Dec(f[7]);
+                            it.EstDiff = Dec(f[8]);
+                            it.KeyPatterns = f.Length > 9 ? Dec(f[9]) : "";
+                            it.DominantKey = f.Length > 10 ? Dec(f[10]) : "";
+                            it.DominantKnown = f.Length > 10;
+                            lock (cacheLock) { cache[md5] = it; }
+                            BeatmapInfo bi = todo[gi];
+                            bi.Analyzed = true;
+                            bi.SunnyStar = st;
+                            bi.KeyType = it.Category;
+                            bi.KeyPatterns = it.KeyPatterns;
+                            bi.DominantKnown = it.DominantKnown;
+                            bi.DominantKey = it.DominantKey;
+                            bi.EstDiff = it.EstDiff;
+                            bi.ActualAlgo = it.Actual;
+                            status[gi] = 1;
+                            o.Done++;
+                            reported++;
+                        }
+                        else if (f[0] == "E" && f.Length >= 3)
+                        {
+                            string epath = Dec(f[1]);
+                            string emsg = Dec(f[2]);
+                            int gi;
+                            if (!pathToGlobal.TryGetValue(epath, out gi) && !pathToGlobal.TryGetValue(Scanner.LongPath(epath), out gi))
+                            {
+                                lock (errBuf) { if (errBuf.Length < 4000) errBuf.AppendLine("E " + emsg); }
+                                return;
+                            }
+                            if (status[gi] != 0) return;
+                            status[gi] = 2;
+                            o.Failed++;
+                            reported++;
+                            if (o.Errors.Count < 20) o.Errors.Add(epath + " : " + emsg);
+                        }
+                    }
+                };
+                p.BeginOutputReadLine();
+                bool exited = false;
+                while (!(exited = p.WaitForExit(1000)))
+                {
+                    DateTime ld;
+                    lock (lineLock) { ld = lastData; }
+                    if ((DateTime.UtcNow - ld).TotalMinutes > 10)
+                    {
+                        try { p.Kill(); } catch { }
+                        throw new InvalidOperationException("分析器长时间无输出，已终止（可能卡在某个谱面上）。");
+                    }
+                }
+                p.WaitForExit();
+                if (p.ExitCode != 0 && reported == 0)
+                {
+                    string err = "";
+                    lock (errBuf) err = errBuf.ToString();
+                    throw new InvalidOperationException("分析器异常退出（exit " + p.ExitCode + "）：" + err.Trim());
+                }
+                return reported > 0;
+            }
+            finally
+            {
+                if (p != null) p.Dispose();
+                try { File.Delete(manifest); } catch { }
+            }
+        }
+
         public static AnalyzeOutcome Analyze(List<BeatmapInfo> items, BackgroundWorker worker)
         {
             EnsureCache();
@@ -417,110 +559,45 @@ namespace OsuFilterSync
             o.Total = todo.Count;
             if (todo.Count == 0) return o;
             string why = "";
-            if (!Available(out why))
-            {
-                throw new InvalidOperationException(why);
-            }
-            string manifest = Path.Combine(BaseDir, "analyzer_manifest_" + Process.GetCurrentProcess().Id + ".txt");
-            StringBuilder mb = new StringBuilder();
-            for (int i = 0; i < todo.Count; i++) mb.AppendLine(todo[i].FullPath ?? "");
-            File.WriteAllText(manifest, mb.ToString(), new UTF8Encoding(false));
-            Process p = null;
+            if (!Available(out why)) throw new InvalidOperationException(why);
+            int[] status = new int[todo.Count];
+            int rounds = 0;
             try
             {
-                ProcessStartInfo psi = new ProcessStartInfo();
-                psi.FileName = NodePath ?? "node";
-                psi.Arguments = "\"" + ScriptPath + "\" \"" + manifest + "\"";
-                psi.WorkingDirectory = AnalyzerDir;
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = true;
-                psi.RedirectStandardOutput = true;
-                psi.RedirectStandardError = true;
-                psi.StandardOutputEncoding = new UTF8Encoding(false);
-                psi.StandardErrorEncoding = new UTF8Encoding(false);
-                try { p = Process.Start(psi); }
-                catch (Exception ex) { throw new InvalidOperationException("无法启动分析器 node.exe（" + psi.FileName + "）：" + ex.Message); }
-                if (p == null) throw new InvalidOperationException("无法启动分析器 node.exe（" + psi.FileName + "）。");
-                StringBuilder errBuf = new StringBuilder();
-                p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e)
+                while (true)
                 {
-                    if (e.Data == null) return;
-                    lock (errBuf) { if (errBuf.Length < 4000) errBuf.AppendLine(e.Data); }
-                };
-                p.BeginErrorReadLine();
-                string line;
-                while ((line = p.StandardOutput.ReadLine()) != null)
-                {
-                    string[] f = line.Split('\t');
-                    if (f.Length == 0) continue;
-                    if (f[0] == "P" && f.Length >= 3)
+                    List<int> pending = new List<int>();
+                    for (int i = 0; i < todo.Count; i++) if (status[i] == 0) pending.Add(i);
+                    if (pending.Count == 0) break;
+                    rounds++;
+                    bool progressed;
+                    try { progressed = RunBatch(todo, pending, status, o, worker); }
+                    catch (Exception ex)
                     {
-                        int d1, t1;
-                        int.TryParse(f[1], out d1);
-                        int.TryParse(f[2], out t1);
-                        if (worker != null && t1 > 0)
-                        {
-                            int pct = (int)((long)d1 * 100 / t1);
-                            if (pct > 100) pct = 100;
-                            worker.ReportProgress(pct, string.Format("正在分析（Mixed） {0} / {1}", d1, t1));
-                        }
+                        if (rounds == 1) throw;
+                        ErrLog.Write("analyze retry failed: " + ex.Message);
+                        progressed = false;
                     }
-                    else if (f[0] == "R" && f.Length >= 9)
-                    {
-                        int idx;
-                        if (!int.TryParse(f[1], out idx) || idx < 0 || idx >= todo.Count) continue;
-                        string md5 = f[2].ToLowerInvariant();
-                        double st;
-                        if (!double.TryParse(f[3], NumberStyles.Float, CultureInfo.InvariantCulture, out st)) continue;
-                        int pc;
-                        int.TryParse(f[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out pc);
-                        AnalyzerItem it = new AnalyzerItem();
-                        it.Star = st;
-                        it.Pct = pc;
-                        it.Actual = Dec(f[5]);
-                        it.Category = Dec(f[6]);
-                        it.ModeTag = Dec(f[7]);
-                        it.EstDiff = Dec(f[8]);
-                        it.KeyPatterns = f.Length > 9 ? Dec(f[9]) : "";
-                        it.DominantKey = f.Length > 10 ? Dec(f[10]) : "";
-                        it.DominantKnown = f.Length > 10;
-                        lock (cacheLock) { cache[md5] = it; }
-                        BeatmapInfo bi = todo[idx];
-                        bi.Analyzed = true;
-                        bi.SunnyStar = st;
-                        bi.KeyType = it.Category;
-                        bi.KeyPatterns = it.KeyPatterns;
-                        bi.DominantKnown = it.DominantKnown;
-                        bi.DominantKey = it.DominantKey;
-                        bi.EstDiff = it.EstDiff;
-                        bi.ActualAlgo = it.Actual;
-                        o.Done++;
-                    }
-                    else if (f[0] == "E" && f.Length >= 3)
-                    {
-                        o.Failed++;
-                        if (o.Errors.Count < 20) o.Errors.Add(Dec(f[1]) + " : " + Dec(f[2]));
-                    }
+                    bool anyPending = false;
+                    for (int i = 0; i < todo.Count; i++) if (status[i] == 0) { anyPending = true; break; }
+                    if (!anyPending) break;
+                    if (!progressed && rounds == 1)
+                        throw new InvalidOperationException("分析器未返回任何结果（异常退出或已崩溃）。");
+                    if (!progressed) break;
+                    if (rounds >= 3) break;
                 }
-                bool exited = p.WaitForExit(60000 * 5);
-                if (!exited)
+                for (int i = 0; i < todo.Count; i++)
                 {
-                    try { p.Kill(); } catch { }
-                    throw new InvalidOperationException("分析器运行超时。");
-                }
-                if (p.ExitCode != 0 && o.Done == 0 && o.Failed == 0)
-                {
-                    string err = "";
-                    lock (errBuf) err = errBuf.ToString();
-                    throw new InvalidOperationException("分析器异常退出（exit " + p.ExitCode + "）：" + err.Trim());
+                    if (status[i] != 0) continue;
+                    status[i] = 2;
+                    o.Failed++;
+                    if (o.Errors.Count < 20) o.Errors.Add((todo[i].FullPath ?? todo[i].DisplayTitle) + " : 分析器未返回结果（可能崩溃/超时）");
                 }
             }
             finally
             {
-                if (p != null) p.Dispose();
-                try { File.Delete(manifest); } catch { }
+                SaveCache();
             }
-            SaveCache();
             return o;
         }
     }
@@ -2567,7 +2644,7 @@ namespace OsuFilterSync
             string why;
             if (!AnalyzerService.Available(out why))
             {
-                MessageBox.Show(why + "\n\n分析需要 Node.js（node 在 PATH 中）以及程序目录下的 analyzer 文件夹（analyze_batch.mjs、js、node_modules）。", "无法分析", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(why + "\n\n分析需要程序目录下的 node\\node.exe（或系统 Node.js）以及 analyzer 文件夹（analyze_batch.mjs、js、node_modules）。", "无法分析", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             List<BeatmapInfo> items = new List<BeatmapInfo>(results);
