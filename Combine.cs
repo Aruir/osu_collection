@@ -1,0 +1,1680 @@
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Windows.Forms;
+
+namespace OsuFilterSync
+{
+    internal static class AudioTool
+    {
+        public static string FindFfmpeg()
+        {
+            return SpeedConverter.FindFfmpeg();
+        }
+
+        public static string Quote(string s)
+        {
+            return "\"" + (s ?? "").Replace("\"", "\\\"") + "\"";
+        }
+
+        public static string Fmt(double v, string fmt)
+        {
+            return v.ToString(fmt, CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>用 ffmpeg 把音频解码成 1000Hz 单声道 s16le，按字节数估算时长（毫秒）。失败返回 -1。</summary>
+        public static int DurationMs(string ffmpeg, string path, out string error)
+        {
+            error = "";
+            string args = "-v error -i " + Quote(path) + " -vn -f s16le -ac 1 -ar 1000 -";
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = ffmpeg;
+                psi.Arguments = args;
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                psi.StandardErrorEncoding = new UTF8Encoding(false);
+                using (Process p = Process.Start(psi))
+                {
+                    if (p == null) { error = "无法启动 ffmpeg"; return -1; }
+                    System.Threading.Tasks.Task<string> errTask = p.StandardError.ReadToEndAsync();
+                    long bytes = 0;
+                    byte[] buf = new byte[65536];
+                    Stream os = p.StandardOutput.BaseStream;
+                    while (true)
+                    {
+                        int n = os.Read(buf, 0, buf.Length);
+                        if (n <= 0) break;
+                        bytes += n;
+                    }
+                    if (!p.WaitForExit(180000))
+                    {
+                        try { p.Kill(); } catch { }
+                        error = "读取音频时长超时";
+                        return -1;
+                    }
+                    if (p.ExitCode != 0)
+                    {
+                        string e2 = "";
+                        try { e2 = errTask.Result ?? ""; } catch { }
+                        e2 = e2.Trim();
+                        if (e2.Length > 260) e2 = e2.Substring(0, 260);
+                        error = "ffmpeg 退出码 " + p.ExitCode + (e2.Length > 0 ? "：" + e2 : "");
+                        return -1;
+                    }
+                    if (bytes <= 0) { error = "音频为空或无法解码"; return -1; }
+                    return (int)Math.Round(bytes / 2.0);
+                }
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return -1;
+            }
+        }
+
+        /// <summary>运行 ffmpeg 参数串；失败时 error 带 stderr 摘要。</summary>
+        public static bool RunArgs(string ffmpeg, string args, int timeoutMs, out string error)
+        {
+            error = "";
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = ffmpeg;
+                psi.Arguments = args;
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardError = true;
+                psi.StandardErrorEncoding = new UTF8Encoding(false);
+                using (Process p = Process.Start(psi))
+                {
+                    if (p == null) { error = "无法启动 ffmpeg"; return false; }
+                    System.Threading.Tasks.Task<string> errTask = p.StandardError.ReadToEndAsync();
+                    if (!p.WaitForExit(timeoutMs))
+                    {
+                        try { p.Kill(); } catch { }
+                        error = "ffmpeg 处理超时";
+                        return false;
+                    }
+                    string err = "";
+                    try { err = errTask.Result ?? ""; } catch { }
+                    if (p.ExitCode != 0)
+                    {
+                        err = err.Trim();
+                        if (err.Length > 300) err = err.Substring(0, 300);
+                        error = "ffmpeg 退出码 " + p.ExitCode + (err.Length > 0 ? "：" + err : "");
+                        return false;
+                    }
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        public static bool MakeSilence(string ffmpeg, string dst, int durationMs, out string error)
+        {
+            double sec = Math.Max(0.05, durationMs / 1000.0);
+            string args = "-y -hide_banner -loglevel error -f lavfi -i anullsrc=r=44100:cl=stereo -t " +
+                          Fmt(sec, "0.###") + " -c:a libmp3lame -q:a 2 " + Quote(dst);
+            return RunArgs(ffmpeg, args, 180000, out error);
+        }
+    }
+
+    internal static class CombineUtil
+    {
+        public static string OneLine(string s)
+        {
+            return (s ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
+        }
+
+        public static string SafeName(string s, string fallback)
+        {
+            if (s == null) return fallback;
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < s.Length; i++)
+            {
+                char ch = s[i];
+                if (ch < 32 || ch == '\\' || ch == '/' || ch == ':' || ch == '*' || ch == '?' || ch == '"' || ch == '<' || ch == '>' || ch == '|')
+                    sb.Append('_');
+                else
+                    sb.Append(ch);
+            }
+            string r = sb.ToString().Trim().TrimEnd('.');
+            if (r.Length == 0) return fallback;
+            if (r.Length > 80) r = r.Substring(0, 80).Trim();
+            return r;
+        }
+
+        public static string UniqueFolder(string songsDir, string baseName)
+        {
+            string safe = SafeName(baseName, "pack");
+            string dir = Path.Combine(songsDir, safe);
+            int n = 2;
+            while (Directory.Exists(Scanner.LongPath(dir)))
+            {
+                dir = Path.Combine(songsDir, safe + " (" + n.ToString(CultureInfo.InvariantCulture) + ")");
+                n++;
+            }
+            return dir;
+        }
+
+        public static string[] ReadLines(string path, out bool bom)
+        {
+            byte[] raw = File.ReadAllBytes(Scanner.LongPath(path));
+            bom = raw.Length >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF;
+            int off = bom ? 3 : 0;
+            string text = Encoding.UTF8.GetString(raw, off, raw.Length - off);
+            return Regex.Split(text, "\r\n|\n|\r");
+        }
+
+        public static string KeyVal(string line)
+        {
+            int c = line.IndexOf(':');
+            return c < 0 ? "" : line.Substring(c + 1).Trim();
+        }
+
+        public static string GetSectionValue(string[] lines, string section, string key)
+        {
+            string sec = "";
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string t = lines[i].Trim();
+                if (t.Length >= 2 && t[0] == '[' && t[t.Length - 1] == ']')
+                {
+                    sec = t.Substring(1, t.Length - 2);
+                    continue;
+                }
+                if (sec == section && t.Length > 0 &&
+                    t.StartsWith(key + ":", StringComparison.OrdinalIgnoreCase))
+                    return KeyVal(t);
+            }
+            return "";
+        }
+
+        public static bool IsMetaKey(string trimmed, string[] keys)
+        {
+            for (int i = 0; i < keys.Length; i++)
+            {
+                if (trimmed.StartsWith(keys[i] + ":", StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
+        public static List<string> SplitCsv(string line)
+        {
+            List<string> parts = new List<string>();
+            StringBuilder cur = new StringBuilder();
+            bool q = false;
+            for (int i = 0; i < line.Length; i++)
+            {
+                char c = line[i];
+                if (c == '"') { q = !q; continue; }
+                if (c == ',' && !q)
+                {
+                    parts.Add(cur.ToString());
+                    cur.Length = 0;
+                }
+                else cur.Append(c);
+            }
+            parts.Add(cur.ToString());
+            return parts;
+        }
+
+        public static string FindBackground(string[] lines)
+        {
+            string sec = "";
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string t = lines[i].Trim();
+                if (t.Length >= 2 && t[0] == '[' && t[t.Length - 1] == ']')
+                {
+                    sec = t.Substring(1, t.Length - 2);
+                    continue;
+                }
+                if (sec != "Events" || t.Length == 0 || t.StartsWith("//")) continue;
+                List<string> f = SplitCsv(t);
+                if (f.Count >= 3 && f[0].Trim() == "0" && f[1].Trim() == "0")
+                {
+                    string name = (f[2] ?? "").Trim().Trim('"');
+                    if (name.Length > 0) return name;
+                }
+            }
+            return null;
+        }
+
+        public static void CopyFile(string src, string dst)
+        {
+            using (FileStream fs = new FileStream(Scanner.LongPath(src), FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (FileStream fd = new FileStream(Scanner.LongPath(dst), FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                byte[] buf = new byte[81920];
+                int n;
+                while ((n = fs.Read(buf, 0, buf.Length)) > 0) fd.Write(buf, 0, n);
+            }
+        }
+
+        public static string DefaultPackVersion(BeatmapInfo bi)
+        {
+            if (bi == null) return "new";
+            string cr = OneLine(bi.Creator);
+            string ti = OneLine(string.IsNullOrEmpty(bi.Title) ? (bi.DisplayTitle ?? "") : bi.Title);
+            string ve = OneLine(bi.Version);
+            string s = cr + "_" + ti + "_" + ve;
+            s = s.Trim('_');
+            return s.Length > 0 ? s : "new";
+        }
+    }
+
+    internal sealed class PackEntry
+    {
+        public BeatmapInfo Map;
+        public string NewVersion;
+    }
+
+    internal sealed class PackOptions
+    {
+        public string PackName = "";
+        public string Creator = "";
+        public string Artist = "Various Artists";
+        public string Tags = "";
+        public List<PackEntry> Entries = new List<PackEntry>();
+    }
+
+    internal sealed class PackOutcome
+    {
+        public string Folder = "";
+        public int Converted;
+        public int Skipped;
+        public int DeleteDurationMs;
+        public List<string> CreatedFiles = new List<string>();
+        public List<string> Errors = new List<string>();
+    }
+
+    internal static class PackBuilder
+    {
+        private static string DeleteOsuTemplate(string packName, string creator, string artist, string tags, long noteTime)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("osu file format v14");
+            sb.AppendLine();
+            sb.AppendLine("[General]");
+            sb.AppendLine("AudioFilename: delete.mp3");
+            sb.AppendLine("AudioLeadIn: 0");
+            sb.AppendLine("PreviewTime: -1");
+            sb.AppendLine("Countdown: 0");
+            sb.AppendLine("SampleSet: Normal");
+            sb.AppendLine("StackLeniency: 0.7");
+            sb.AppendLine("Mode: 3");
+            sb.AppendLine("LetterboxInBreaks: 0");
+            sb.AppendLine("SpecialStyle: 0");
+            sb.AppendLine("WidescreenStoryboard: 0");
+            sb.AppendLine();
+            sb.AppendLine("[Editor]");
+            sb.AppendLine("DistanceSpacing: 1");
+            sb.AppendLine("BeatDivisor: 4");
+            sb.AppendLine("GridSize: 4");
+            sb.AppendLine("TimelineZoom: 1");
+            sb.AppendLine();
+            sb.AppendLine("[Metadata]");
+            sb.AppendLine("Title: " + packName);
+            sb.AppendLine("TitleUnicode: " + packName);
+            sb.AppendLine("Artist: " + artist);
+            sb.AppendLine("ArtistUnicode: " + artist);
+            sb.AppendLine("Creator: " + creator);
+            sb.AppendLine("Version: delete");
+            sb.AppendLine("Source:");
+            sb.AppendLine("Tags: " + tags);
+            sb.AppendLine("BeatmapID:0");
+            sb.AppendLine("BeatmapSetID:-1");
+            sb.AppendLine();
+            sb.AppendLine("[Difficulty]");
+            sb.AppendLine("HPDrainRate:8");
+            sb.AppendLine("CircleSize:4");
+            sb.AppendLine("OverallDifficulty:8");
+            sb.AppendLine("ApproachRate:5");
+            sb.AppendLine("SliderMultiplier:1.4");
+            sb.AppendLine("SliderTickRate:1");
+            sb.AppendLine();
+            sb.AppendLine("[Events]");
+            sb.AppendLine("//Background and Video events");
+            sb.AppendLine();
+            sb.AppendLine("[TimingPoints]");
+            sb.AppendLine("0,500,4,1,0,100,1,0");
+            sb.AppendLine();
+            sb.AppendLine("[HitObjects]");
+            sb.AppendLine("64,192," + noteTime.ToString(CultureInfo.InvariantCulture) + ",1,0,0:0:0:0:");
+            return sb.ToString();
+        }
+
+        public static PackOutcome BuildPack(string osuDir, PackOptions opt, BackgroundWorker worker)
+        {
+            PackOutcome o = new PackOutcome();
+            if (opt == null) { o.Errors.Add("选项为空"); return o; }
+            string songsDir = Path.Combine(osuDir ?? "", "Songs");
+            string ff = AudioTool.FindFfmpeg();
+            if (ff == null)
+            {
+                o.Errors.Add("未找到 ffmpeg。生成 delete.mp3 需要 ffmpeg，请安装 ffmpeg 或设置环境变量 FFMPEG_PATH。");
+                return o;
+            }
+            if (!Directory.Exists(Scanner.LongPath(songsDir)))
+            {
+                o.Errors.Add("找不到 Songs 目录：" + songsDir);
+                return o;
+            }
+            List<PackEntry> entries = opt.Entries ?? new List<PackEntry>();
+            if (entries.Count == 0) { o.Errors.Add("没有可打包的谱面"); return o; }
+            string packName = CombineUtil.OneLine(opt.PackName);
+            if (packName.Length == 0) packName = "pack";
+            string creator = CombineUtil.OneLine(opt.Creator);
+            if (creator.Length == 0) creator = "1";
+            string artist = CombineUtil.OneLine(opt.Artist);
+            if (artist.Length == 0) artist = "Various Artists";
+            string tags = CombineUtil.OneLine(opt.Tags);
+
+            string folder = CombineUtil.UniqueFolder(songsDir, packName);
+            try { Directory.CreateDirectory(Scanner.LongPath(folder)); }
+            catch (Exception ex) { o.Errors.Add("创建曲包文件夹失败：" + ex.Message); return o; }
+
+            string[] metaKeys = new string[] { "Title", "TitleUnicode", "Artist", "ArtistUnicode", "Creator", "Version", "Tags", "BeatmapID", "BeatmapSetID" };
+            int written = 0;
+            List<int> durations = new List<int>();
+            long lastReport = Stopwatch.GetTimestamp();
+            for (int i = 0; i < entries.Count; i++)
+            {
+                PackEntry e = entries[i];
+                try
+                {
+                    if (e == null || e.Map == null) throw new Exception("条目为空");
+                    BeatmapInfo bi = e.Map;
+                    if (string.IsNullOrEmpty(bi.FullPath) || !File.Exists(Scanner.LongPath(bi.FullPath)))
+                        throw new Exception("找不到原始 .osu 文件");
+                    bool bom;
+                    string[] lines = CombineUtil.ReadLines(bi.FullPath, out bom);
+                    string modeStr = CombineUtil.GetSectionValue(lines, "General", "Mode");
+                    int modeInt;
+                    if (!int.TryParse(modeStr, out modeInt) || modeInt != 3) throw new Exception("不是 osu!mania 谱面");
+                    string audioRel = CombineUtil.GetSectionValue(lines, "General", "AudioFilename");
+                    audioRel = (audioRel ?? "").Trim().Trim('"');
+                    if (audioRel.Length == 0) throw new Exception("缺少 AudioFilename");
+                    string dir = Path.GetDirectoryName(bi.FullPath) ?? "";
+                    string audioPath = Path.IsPathRooted(audioRel) ? audioRel : Path.Combine(dir, audioRel);
+                    if (!File.Exists(Scanner.LongPath(audioPath))) throw new Exception("找不到音频文件：" + audioRel);
+                    string derr;
+                    int dur = AudioTool.DurationMs(ff, audioPath, out derr);
+                    if (dur <= 0) throw new Exception("读取音频时长失败" + (derr.Length > 0 ? "：" + derr : ""));
+
+                    string audioExt = Path.GetExtension(audioRel).ToLowerInvariant();
+                    if (audioExt.Length == 0) audioExt = ".mp3";
+                    int n = written + 1;
+                    string nStr = n.ToString(CultureInfo.InvariantCulture);
+                    string newAudioName = nStr + audioExt;
+                    CombineUtil.CopyFile(audioPath, Path.Combine(folder, newAudioName));
+
+                    string bgName = null;
+                    string bgRel = CombineUtil.FindBackground(lines);
+                    if (!string.IsNullOrEmpty(bgRel))
+                    {
+                        string bgPath2 = Path.IsPathRooted(bgRel) ? bgRel : Path.Combine(dir, bgRel);
+                        string bgExt = Path.GetExtension(bgRel).ToLowerInvariant();
+                        if ((bgExt == ".jpg" || bgExt == ".jpeg" || bgExt == ".png" || bgExt == ".bmp" || bgExt == ".gif") &&
+                            File.Exists(Scanner.LongPath(bgPath2)))
+                        {
+                            bgName = nStr + bgExt;
+                            CombineUtil.CopyFile(bgPath2, Path.Combine(folder, bgName));
+                        }
+                    }
+
+                    string ver = CombineUtil.OneLine(e.NewVersion);
+                    if (ver.Length == 0) ver = CombineUtil.DefaultPackVersion(bi);
+
+                    StringBuilder sb = new StringBuilder();
+                    string sec = "";
+                    bool audioWritten = false, metaWritten = false;
+                    for (int li = 0; li < lines.Length; li++)
+                    {
+                        string raw = lines[li];
+                        string t = raw.Trim();
+                        if (t.Length >= 2 && t[0] == '[' && t[t.Length - 1] == ']')
+                        {
+                            sec = t.Substring(1, t.Length - 2);
+                            sb.AppendLine(t);
+                            if (sec == "General" && !audioWritten)
+                            {
+                                sb.AppendLine("AudioFilename: " + newAudioName);
+                                audioWritten = true;
+                            }
+                            else if (sec == "Metadata" && !metaWritten)
+                            {
+                                sb.AppendLine("Title: " + packName);
+                                sb.AppendLine("TitleUnicode: " + packName);
+                                sb.AppendLine("Artist: " + artist);
+                                sb.AppendLine("ArtistUnicode: " + artist);
+                                sb.AppendLine("Creator: " + creator);
+                                sb.AppendLine("Version: " + ver);
+                                sb.AppendLine("Tags: " + tags);
+                                sb.AppendLine("BeatmapID: 0");
+                                sb.AppendLine("BeatmapSetID: -1");
+                                metaWritten = true;
+                            }
+                            else if (sec == "Events")
+                            {
+                                if (bgName != null) sb.AppendLine("0,0,\"" + bgName + "\",0,0");
+                            }
+                            continue;
+                        }
+                        if (sec == "General" && t.StartsWith("AudioFilename:", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (sec == "Metadata" && CombineUtil.IsMetaKey(t, metaKeys)) continue;
+                        if (sec == "Events") continue;
+                        sb.AppendLine(raw);
+                    }
+                    string outOsu = Path.Combine(folder, nStr + ".osu");
+                    File.WriteAllBytes(Scanner.LongPath(outOsu), new UTF8Encoding(false).GetBytes(sb.ToString()));
+                    o.CreatedFiles.Add(outOsu);
+                    durations.Add(dur);
+                    written++;
+                }
+                catch (Exception ex)
+                {
+                    o.Skipped++;
+                    if (o.Errors.Count < 20)
+                        o.Errors.Add((e != null && e.Map != null ? (e.Map.DisplayTitle ?? "?") : "?") + " : " + ex.Message);
+                }
+                if (worker != null)
+                {
+                    long now = Stopwatch.GetTimestamp();
+                    if (i == entries.Count - 1 || now - lastReport > Stopwatch.Frequency / 5)
+                    {
+                        lastReport = now;
+                        int pct = entries.Count > 0 ? (int)((i + 1) * 100L / entries.Count) : 100;
+                        if (pct > 100) pct = 100;
+                        worker.ReportProgress(pct, "正在打包 " + (i + 1) + " / " + entries.Count + "：" + (e != null && e.Map != null ? (e.Map.DisplayTitle ?? "") : ""));
+                    }
+                }
+            }
+
+            if (written == 0)
+            {
+                try { Directory.Delete(Scanner.LongPath(folder), true); } catch { }
+                if (o.Errors.Count == 0) o.Errors.Add("没有成功打包任何谱面");
+                return o;
+            }
+
+            int maxDur = 0;
+            for (int i = 0; i < durations.Count; i++) if (durations[i] > maxDur) maxDur = durations[i];
+            int deleteMs = maxDur + 5000;
+            if (deleteMs < 10000) deleteMs = 10000;
+            string delMp3 = Path.Combine(folder, "delete.mp3");
+            string err;
+            if (!AudioTool.MakeSilence(ff, delMp3, deleteMs, out err))
+            {
+                o.Errors.Add("生成 delete.mp3 失败：" + err);
+                o.Skipped += written;
+                return o;
+            }
+            long noteTime = Math.Max(0, deleteMs - 500);
+            string delOsu = Path.Combine(folder, "delete.osu");
+            File.WriteAllBytes(Scanner.LongPath(delOsu), new UTF8Encoding(false).GetBytes(DeleteOsuTemplate(packName, creator, artist, tags, noteTime)));
+            o.CreatedFiles.Add(delOsu);
+            o.DeleteDurationMs = deleteMs;
+            o.Converted = written;
+            o.Folder = folder;
+            return o;
+        }
+    }
+
+    internal sealed class DanOptions
+    {
+        public string Title = "Dan";
+        public string Version = "Dan";
+        public string Creator = "";
+        public string Artist = "Various Artists";
+        public string Tags = "";
+        public double RestSeconds = 5.0;
+        public string RestAudioPath = "";
+        public double FadeInSec = 0;
+        public int FadeInPct = 0;
+        public double FadeOutSec = 0;
+        public int FadeOutPct = 0;
+        public List<BeatmapInfo> Maps = new List<BeatmapInfo>();
+    }
+
+    internal sealed class DanOutcome
+    {
+        public string Folder = "";
+        public string CreatedFile = "";
+        public int Merged;
+        public int Skipped;
+        public double BaseBpm;
+        public double TotalMs;
+        public double FadeInSec;
+        public int FadeInPct;
+        public double FadeOutSec;
+        public int FadeOutPct;
+        public List<string> CreatedFiles = new List<string>();
+        public List<string> Errors = new List<string>();
+    }
+
+    internal static class DanBuilder
+    {
+        private sealed class Src
+        {
+            public BeatmapInfo Map;
+            public string AudioPath = "";
+            public int DurationMs;
+            public List<string[]> Reds = new List<string[]>();
+            public List<string> Hits = new List<string>();
+            public double Hp = 8, Cs = 4, Od = 8, Ar = 5;
+        }
+
+        private sealed class TLine
+        {
+            public long Time;
+            public int Red;
+            public string Text = "";
+        }
+
+        private static Src LoadSource(BeatmapInfo bi, string ff, out string error)
+        {
+            error = "";
+            if (bi == null) { error = "条目为空"; return null; }
+            if (string.IsNullOrEmpty(bi.FullPath) || !File.Exists(Scanner.LongPath(bi.FullPath)))
+            {
+                error = "找不到 .osu 文件";
+                return null;
+            }
+            bool bom;
+            string[] lines = CombineUtil.ReadLines(bi.FullPath, out bom);
+            string sec = "";
+            string audioRel = "";
+            int mode = -1;
+            double hp = 8, cs = 4, od = 8, ar = 5;
+            List<string[]> reds = new List<string[]>();
+            List<string> hco = new List<string>();
+            for (int li = 0; li < lines.Length; li++)
+            {
+                string raw = lines[li];
+                string t = raw.Trim();
+                if (t.Length >= 2 && t[0] == '[' && t[t.Length - 1] == ']')
+                {
+                    sec = t.Substring(1, t.Length - 2);
+                    continue;
+                }
+                if (sec == "General")
+                {
+                    if (t.StartsWith("Mode:", StringComparison.OrdinalIgnoreCase)) int.TryParse(CombineUtil.KeyVal(t), out mode);
+                    else if (t.StartsWith("AudioFilename:", StringComparison.OrdinalIgnoreCase)) audioRel = CombineUtil.KeyVal(t);
+                }
+                else if (sec == "Difficulty" && t.Length > 0)
+                {
+                    int c = t.IndexOf(':');
+                    if (c <= 0) continue;
+                    string k = t.Substring(0, c).Trim();
+                    double d;
+                    if (!double.TryParse(t.Substring(c + 1).Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out d)) continue;
+                    if (k == "HPDrainRate") hp = d;
+                    else if (k == "CircleSize") cs = d;
+                    else if (k == "OverallDifficulty") od = d;
+                    else if (k == "ApproachRate") ar = d;
+                }
+                else if (sec == "TimingPoints" && t.Length > 0 && t[0] != '/')
+                {
+                    string[] f = t.Split(',');
+                    if (f.Length < 2) continue;
+                    double tm, bl;
+                    if (!double.TryParse(f[0].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out tm)) continue;
+                    if (!double.TryParse(f[1].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out bl)) continue;
+                    int unin = 1;
+                    if (f.Length >= 7) int.TryParse(f[6].Trim(), out unin);
+                    if (unin != 0 && bl > 0)
+                    {
+                        string[] nf = new string[8];
+                        nf[0] = f[0].Trim();
+                        nf[1] = f[1].Trim();
+                        nf[2] = f.Length > 2 ? f[2].Trim() : "4";
+                        nf[3] = f.Length > 3 ? f[3].Trim() : "1";
+                        nf[4] = f.Length > 4 ? f[4].Trim() : "0";
+                        nf[5] = f.Length > 5 ? f[5].Trim() : "100";
+                        nf[6] = "1";
+                        nf[7] = f.Length > 7 ? f[7].Trim() : "0";
+                        reds.Add(nf);
+                    }
+                }
+                else if (sec == "HitObjects" && t.Length > 0 && t[0] != '/')
+                {
+                    hco.Add(raw);
+                }
+            }
+            if (mode != 3) { error = "不是 osu!mania 谱面"; return null; }
+            audioRel = (audioRel ?? "").Trim().Trim('"');
+            if (audioRel.Length == 0) { error = "缺少 AudioFilename"; return null; }
+            string dir = Path.GetDirectoryName(bi.FullPath) ?? "";
+            string audioPath = Path.IsPathRooted(audioRel) ? audioRel : Path.Combine(dir, audioRel);
+            if (!File.Exists(Scanner.LongPath(audioPath))) { error = "找不到音频文件：" + audioRel; return null; }
+            string derr;
+            int dur = AudioTool.DurationMs(ff, audioPath, out derr);
+            if (dur <= 0) { error = "读取音频时长失败" + (derr.Length > 0 ? "：" + derr : ""); return null; }
+            if (reds.Count == 0)
+                reds.Add(new string[] { "0", "500", "4", "1", "0", "100", "1", "0" });
+            Src s = new Src();
+            s.Map = bi;
+            s.AudioPath = audioPath;
+            s.DurationMs = dur;
+            s.Reds = reds;
+            s.Hits = hco;
+            s.Hp = hp; s.Cs = cs; s.Od = od; s.Ar = ar;
+            return s;
+        }
+
+        private static string BuildOsu(DanOptions opt, List<Src> srcs, List<TLine> tls, List<string> hits, double totalMs)
+        {
+            string title = CombineUtil.OneLine(opt.Title); if (title.Length == 0) title = "Dan";
+            string version = CombineUtil.OneLine(opt.Version); if (version.Length == 0) version = "Dan";
+            string creator = CombineUtil.OneLine(opt.Creator); if (creator.Length == 0) creator = "1";
+            string artist = CombineUtil.OneLine(opt.Artist); if (artist.Length == 0) artist = "Various Artists";
+            string tags = CombineUtil.OneLine(opt.Tags);
+            Src first = srcs[0];
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("osu file format v14");
+            sb.AppendLine();
+            sb.AppendLine("[General]");
+            sb.AppendLine("AudioFilename: audio.mp3");
+            sb.AppendLine("AudioLeadIn: 0");
+            sb.AppendLine("PreviewTime: -1");
+            sb.AppendLine("Countdown: 0");
+            sb.AppendLine("SampleSet: Normal");
+            sb.AppendLine("StackLeniency: 0.7");
+            sb.AppendLine("Mode: 3");
+            sb.AppendLine("LetterboxInBreaks: 0");
+            sb.AppendLine("SpecialStyle: 0");
+            sb.AppendLine("WidescreenStoryboard: 0");
+            sb.AppendLine();
+            sb.AppendLine("[Editor]");
+            sb.AppendLine("DistanceSpacing: 1");
+            sb.AppendLine("BeatDivisor: 4");
+            sb.AppendLine("GridSize: 4");
+            sb.AppendLine("TimelineZoom: 1");
+            sb.AppendLine();
+            sb.AppendLine("[Metadata]");
+            sb.AppendLine("Title:" + title);
+            sb.AppendLine("TitleUnicode:" + title);
+            sb.AppendLine("Artist:" + artist);
+            sb.AppendLine("ArtistUnicode:" + artist);
+            sb.AppendLine("Creator:" + creator);
+            sb.AppendLine("Version:" + version);
+            sb.AppendLine("Source:");
+            sb.AppendLine("Tags:" + tags);
+            sb.AppendLine("BeatmapID:0");
+            sb.AppendLine("BeatmapSetID:-1");
+            sb.AppendLine();
+            sb.AppendLine("[Difficulty]");
+            sb.AppendLine("HPDrainRate:" + AudioTool.Fmt(first.Hp, "0.##"));
+            sb.AppendLine("CircleSize:" + AudioTool.Fmt(first.Cs, "0.##"));
+            sb.AppendLine("OverallDifficulty:" + AudioTool.Fmt(first.Od, "0.##"));
+            sb.AppendLine("ApproachRate:" + AudioTool.Fmt(first.Ar, "0.##"));
+            sb.AppendLine("SliderMultiplier:1.4");
+            sb.AppendLine("SliderTickRate:1");
+            sb.AppendLine();
+            sb.AppendLine("[Events]");
+            sb.AppendLine("//Background and Video events");
+            sb.AppendLine();
+            sb.AppendLine("[TimingPoints]");
+            for (int i = 0; i < tls.Count; i++) sb.AppendLine(tls[i].Text);
+            sb.AppendLine();
+            sb.AppendLine("[HitObjects]");
+            for (int i = 0; i < hits.Count; i++) sb.AppendLine(hits[i]);
+            return sb.ToString();
+        }
+
+        public static DanOutcome Build(string osuDir, DanOptions opt, BackgroundWorker worker)
+        {
+            DanOutcome o = new DanOutcome();
+            if (opt == null) { o.Errors.Add("选项为空"); return o; }
+            string songsDir = Path.Combine(osuDir ?? "", "Songs");
+            if (!Directory.Exists(Scanner.LongPath(songsDir)))
+            {
+                o.Errors.Add("找不到 Songs 目录：" + songsDir);
+                return o;
+            }
+            string ff = AudioTool.FindFfmpeg();
+            if (ff == null)
+            {
+                o.Errors.Add("未找到 ffmpeg。合成段位需要 ffmpeg 拼接音频，请安装 ffmpeg 或设置环境变量 FFMPEG_PATH。");
+                return o;
+            }
+            string title = CombineUtil.OneLine(opt.Title); if (title.Length == 0) title = "Dan";
+            string version = CombineUtil.OneLine(opt.Version); if (version.Length == 0) version = "Dan";
+            string creator = CombineUtil.OneLine(opt.Creator); if (creator.Length == 0) creator = "1";
+            string tags = CombineUtil.OneLine(opt.Tags);
+            double restSec = opt.RestSeconds;
+            if (restSec < 0) restSec = 0;
+            string restPath = (opt.RestAudioPath ?? "").Trim();
+            int restMs = -1;
+            string err;
+            if (restPath.Length > 0)
+            {
+                if (!File.Exists(Scanner.LongPath(restPath)))
+                {
+                    o.Errors.Add("自定义休息音频不存在：" + restPath);
+                    return o;
+                }
+                restMs = AudioTool.DurationMs(ff, restPath, out err);
+                if (restMs <= 0)
+                {
+                    o.Errors.Add("无法读取自定义休息音频时长" + (err.Length > 0 ? "：" + err : ""));
+                    return o;
+                }
+            }
+            if (restMs < 0) restMs = (int)Math.Round(restSec * 1000.0);
+
+            List<BeatmapInfo> maps = opt.Maps ?? new List<BeatmapInfo>();
+            List<Src> srcs = new List<Src>();
+            long lastReport = Stopwatch.GetTimestamp();
+            for (int i = 0; i < maps.Count; i++)
+            {
+                try
+                {
+                    string lerr;
+                    Src s = LoadSource(maps[i], ff, out lerr);
+                    if (s == null)
+                    {
+                        o.Skipped++;
+                        if (o.Errors.Count < 20)
+                            o.Errors.Add((maps[i] != null ? (maps[i].DisplayTitle ?? "?") : "?") + " : " + lerr);
+                    }
+                    else srcs.Add(s);
+                }
+                catch (Exception ex)
+                {
+                    o.Skipped++;
+                    if (o.Errors.Count < 20)
+                        o.Errors.Add((maps[i] != null ? (maps[i].DisplayTitle ?? "?") : "?") + " : " + ex.Message);
+                }
+                Report(worker, ref lastReport, i, maps.Count, "正在读取谱面 " + (i + 1) + " / " + maps.Count + "：" + (maps[i] != null ? (maps[i].DisplayTitle ?? "") : ""));
+            }
+            if (srcs.Count < 2)
+            {
+                o.Errors.Add("至少需要 2 个可合并的谱面（有效 [" + srcs.Count + "] 个）。");
+                return o;
+            }
+            int keys = (int)Math.Round(srcs[0].Cs, MidpointRounding.AwayFromZero);
+            for (int i = 1; i < srcs.Count; i++)
+            {
+                if ((int)Math.Round(srcs[i].Cs, MidpointRounding.AwayFromZero) != keys)
+                {
+                    o.Errors.Add("所选谱面的键数不一致（CircleSize/Keys 不同），无法合成到同一个难度。");
+                    return o;
+                }
+            }
+            double baseBpm = 0;
+            for (int i = 0; i < srcs.Count; i++)
+            {
+                for (int j = 0; j < srcs[i].Reds.Count; j++)
+                {
+                    double bl;
+                    if (double.TryParse(srcs[i].Reds[j][1], NumberStyles.Float, CultureInfo.InvariantCulture, out bl) && bl > 0)
+                    {
+                        double bpm = 60000.0 / bl;
+                        if (bpm > baseBpm) baseBpm = bpm;
+                    }
+                }
+            }
+            if (baseBpm <= 0) baseBpm = 120.0;
+            o.BaseBpm = baseBpm;
+
+            // 偏移：每段之间插入 restMs
+            List<long> offs = new List<long>();
+            long total = 0;
+            for (int i = 0; i < srcs.Count; i++)
+            {
+                offs.Add(total);
+                total += srcs[i].DurationMs;
+                if (i < srcs.Count - 1) total += restMs;
+            }
+            o.TotalMs = total;
+
+            // TimingPoints：红线按偏移平移，红线后紧跟绿线（SV = baseBpm / 该段 BPM）
+            List<TLine> tls = new List<TLine>();
+            for (int i = 0; i < srcs.Count; i++)
+            {
+                for (int j = 0; j < srcs[i].Reds.Count; j++)
+                {
+                    string[] red = srcs[i].Reds[j];
+                    double tm, bl;
+                    if (!double.TryParse(red[0], NumberStyles.Float, CultureInfo.InvariantCulture, out tm)) continue;
+                    if (!double.TryParse(red[1], NumberStyles.Float, CultureInfo.InvariantCulture, out bl) || bl <= 0) continue;
+                    long nt = (long)Math.Round(offs[i] + tm, MidpointRounding.AwayFromZero);
+                    double bpm = 60000.0 / bl;
+                    double sv = baseBpm / bpm;
+                    double gbl = -100.0 / sv;
+                    string redText = nt.ToString(CultureInfo.InvariantCulture) + "," + AudioTool.Fmt(bl, "0.##########") + "," + red[2] + "," + red[3] + "," + red[4] + "," + red[5] + ",1," + red[7];
+                    string greenText = nt.ToString(CultureInfo.InvariantCulture) + "," + AudioTool.Fmt(gbl, "0.##########") + "," + red[2] + "," + red[3] + "," + red[4] + "," + red[5] + ",0," + red[7];
+                    TLine tr = new TLine(); tr.Time = nt; tr.Red = 1; tr.Text = redText; tls.Add(tr);
+                    TLine tg = new TLine(); tg.Time = nt; tg.Red = 0; tg.Text = greenText; tls.Add(tg);
+                }
+            }
+            tls.Sort(delegate(TLine a, TLine b)
+            {
+                int c = a.Time.CompareTo(b.Time);
+                if (c != 0) return c;
+                return b.Red.CompareTo(a.Red);
+            });
+
+            List<string> hits = new List<string>();
+            for (int i = 0; i < srcs.Count; i++)
+            {
+                for (int k = 0; k < srcs[i].Hits.Count; k++)
+                {
+                    string[] f = srcs[i].Hits[k].Split(',');
+                    if (f.Length < 5) continue;
+                    double tm;
+                    int type;
+                    if (!double.TryParse(f[2].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out tm)) continue;
+                    if (!int.TryParse(f[3].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out type)) continue;
+                    long nt = (long)Math.Round(offs[i] + tm, MidpointRounding.AwayFromZero);
+                    f[2] = nt.ToString(CultureInfo.InvariantCulture);
+                    if (((type & 128) != 0 || (type & 8) != 0) && f.Length >= 6)
+                    {
+                        string rest = f[5];
+                        int ci = rest.IndexOf(':');
+                        string endStr = ci >= 0 ? rest.Substring(0, ci) : rest;
+                        double endMs;
+                        if (double.TryParse(endStr.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out endMs))
+                        {
+                            long nend = (long)Math.Round(offs[i] + endMs, MidpointRounding.AwayFromZero);
+                            f[5] = nend.ToString(CultureInfo.InvariantCulture) + (ci >= 0 ? rest.Substring(ci) : "");
+                        }
+                    }
+                    hits.Add(string.Join(",", f));
+                }
+            }
+
+            string folder = CombineUtil.UniqueFolder(songsDir, title);
+            try { Directory.CreateDirectory(Scanner.LongPath(folder)); }
+            catch (Exception ex) { o.Errors.Add("创建文件夹失败：" + ex.Message); return o; }
+
+            // 拼接音频：依次 谱面音频 / 休息段 ...
+            try
+            {
+                StringBuilder inputs = new StringBuilder();
+                int idx = 0;
+                for (int i = 0; i < srcs.Count; i++)
+                {
+                    inputs.Append(" -i ").Append(AudioTool.Quote(srcs[i].AudioPath));
+                    idx++;
+                    if (i < srcs.Count - 1)
+                    {
+                        if (restPath.Length > 0) inputs.Append(" -i ").Append(AudioTool.Quote(restPath));
+                        else inputs.Append(" -f lavfi -t ").Append(AudioTool.Fmt(restMs / 1000.0, "0.###")).Append(" -i anullsrc=r=44100:cl=stereo");
+                        idx++;
+                    }
+                }
+                StringBuilder filt = new StringBuilder();
+                for (int k = 0; k < idx; k++)
+                {
+                    filt.Append("[").Append(k).Append(":a]aresample=44100,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[s").Append(k).Append("];");
+                }
+                for (int k = 0; k < idx; k++) filt.Append("[s").Append(k).Append("]");
+                filt.Append("concat=n=").Append(idx).Append(":v=0:a=1[outa]");
+
+                // 渐入 / 渐出：作用于合成后的整首音频（线性音量包络）
+                double totalSec = total / 1000.0;
+                if (totalSec <= 0) totalSec = 0.001;
+                double fadeInD = opt.FadeInSec;
+                if (fadeInD < 0) fadeInD = 0;
+                if (fadeInD > totalSec) fadeInD = totalSec;
+                if (fadeInD < 0.001) fadeInD = 0;
+                double fadeOutD = opt.FadeOutSec;
+                if (fadeOutD < 0) fadeOutD = 0;
+                if (fadeOutD > totalSec) fadeOutD = totalSec;
+                if (fadeInD + fadeOutD > totalSec) fadeOutD = Math.Max(0, totalSec - fadeInD);
+                if (fadeOutD < 0.001) fadeOutD = 0;
+                int fadeInP = opt.FadeInPct;
+                if (fadeInP < 0) fadeInP = 0; if (fadeInP > 100) fadeInP = 100;
+                int fadeOutP = opt.FadeOutPct;
+                if (fadeOutP < 0) fadeOutP = 0; if (fadeOutP > 100) fadeOutP = 100;
+                o.FadeInSec = fadeInD; o.FadeInPct = fadeInP;
+                o.FadeOutSec = fadeOutD; o.FadeOutPct = fadeOutP;
+                string mapName = "[outa]";
+                if (fadeInD > 0 || fadeOutD > 0)
+                {
+                    string sT = AudioTool.Fmt(totalSec, "0.######");
+                    string sIn = AudioTool.Fmt(fadeInD, "0.######");
+                    string sOut = AudioTool.Fmt(fadeOutD, "0.######");
+                    string inF = AudioTool.Fmt(fadeInP / 100.0, "0.######");
+                    string outF = AudioTool.Fmt(fadeOutP / 100.0, "0.######");
+                    string inExpr = "(" + inF + "+(1-" + inF + ")*t/" + sIn + ")";
+                    string outExpr = "(" + outF + "+(1-" + outF + ")*(" + sT + "-t)/" + sOut + ")";
+                    string expr;
+                    if (fadeInD > 0 && fadeOutD > 0)
+                        expr = "if(lt(t," + sIn + ")," + inExpr + ",if(gt(t," + AudioTool.Fmt(totalSec - fadeOutD, "0.######") + ")," + outExpr + ",1))";
+                    else if (fadeInD > 0)
+                        expr = "if(lt(t," + sIn + ")," + inExpr + ",1)";
+                    else
+                        expr = "if(gt(t," + AudioTool.Fmt(totalSec - fadeOutD, "0.000000") + ")," + outExpr + ",1)";
+                    filt.Append(";[outa]volume=volume='").Append(expr).Append("':eval=frame[outv]");
+                    mapName = "[outv]";
+                }
+                string audioDst = Path.Combine(folder, "audio.mp3");
+                string args = "-y -hide_banner -loglevel error" + inputs.ToString() +
+                              " -filter_complex " + AudioTool.Quote(filt.ToString()) +
+                              " -map " + AudioTool.Quote(mapName) +
+                              " -c:a libmp3lame -q:a 2 -ar 44100 -ac 2 " + AudioTool.Quote(audioDst);
+                if (!AudioTool.RunArgs(ff, args, 900000, out err))
+                {
+                    try { Directory.Delete(Scanner.LongPath(folder), true); } catch { }
+                    o.Errors.Add("ffmpeg 拼接音频失败：" + err);
+                    return o;
+                }
+            }
+            catch (Exception ex)
+            {
+                try { Directory.Delete(Scanner.LongPath(folder), true); } catch { }
+                o.Errors.Add("拼接音频失败：" + ex.Message);
+                return o;
+            }
+
+            string text = BuildOsu(opt, srcs, tls, hits, total);
+            string osuName = CombineUtil.SafeName(title, "dan") + " [" + CombineUtil.SafeName(version, "Dan") + "].osu";
+            string osuPath = Path.Combine(folder, osuName);
+            try
+            {
+                File.WriteAllBytes(Scanner.LongPath(osuPath), new UTF8Encoding(false).GetBytes(text));
+            }
+            catch (Exception ex)
+            {
+                try { Directory.Delete(Scanner.LongPath(folder), true); } catch { }
+                o.Errors.Add("写入 .osu 失败：" + ex.Message);
+                return o;
+            }
+            o.Folder = folder;
+            o.CreatedFile = osuPath;
+            o.CreatedFiles.Add(osuPath);
+            o.Merged = srcs.Count;
+            return o;
+        }
+
+        private static void Report(BackgroundWorker worker, ref long lastReport, int i, int n, string msg)
+        {
+            if (worker == null) return;
+            long now = Stopwatch.GetTimestamp();
+            if (i == n - 1 || now - lastReport > Stopwatch.Frequency / 5)
+            {
+                lastReport = now;
+                int pct = n > 0 ? (int)((i + 1) * 100L / n) : 100;
+                if (pct > 100) pct = 100;
+                worker.ReportProgress(pct, msg);
+            }
+        }
+    }
+
+    // =====================================================================
+    // 曲包打包对话框
+    // =====================================================================
+    internal sealed class PackDialog : Form
+    {
+        private TextBox txtPackName, txtCreator, txtArtist, txtTags;
+        private Panel listPanel;
+        private readonly List<BeatmapInfo> maps;
+        private readonly List<TextBox> verBoxes = new List<TextBox>();
+        public PackOptions Options;
+
+        private static void ScaleTree(Control parent, float s)
+        {
+            foreach (Control c in parent.Controls)
+            {
+                bool autoSized = c.AutoSize && (c is Label || c is CheckBox || c is RadioButton);
+                if (!autoSized) c.Size = new Size((int)Math.Round(c.Width * s), (int)Math.Round(c.Height * s));
+                c.Location = new Point((int)Math.Round(c.Left * s), (int)Math.Round(c.Top * s));
+                ScaleTree(c, s);
+            }
+        }
+
+        public PackDialog(List<BeatmapInfo> mapsIn)
+        {
+            maps = mapsIn ?? new List<BeatmapInfo>();
+            Text = "曲包打包";
+            Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
+            AutoScaleMode = AutoScaleMode.None;
+            ClientSize = new Size(700, 716);
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterParent;
+            BackColor = Color.FromArgb(245, 247, 250);
+
+            Label head = new Label();
+            head.Text = "曲包打包（把所选谱面打成一个曲包，生成新文件夹；原谱面不变）";
+            head.AutoSize = true;
+            head.Location = new Point(18, 14);
+            Controls.Add(head);
+
+            Label lblPackName = new Label();
+            lblPackName.Text = "曲包名：";
+            lblPackName.AutoSize = true;
+            lblPackName.Location = new Point(18, 48);
+            Controls.Add(lblPackName);
+
+            txtPackName = new TextBox();
+            txtPackName.Name = "txtPackName";
+            txtPackName.Location = new Point(86, 44);
+            txtPackName.Size = new Size(300, 23);
+            Controls.Add(txtPackName);
+
+            Label lblCreator = new Label();
+            lblCreator.Text = "谱师/用户名：";
+            lblCreator.AutoSize = true;
+            lblCreator.Location = new Point(404, 48);
+            Controls.Add(lblCreator);
+
+            txtCreator = new TextBox();
+            txtCreator.Name = "txtCreator";
+            txtCreator.Location = new Point(494, 44);
+            txtCreator.Size = new Size(188, 23);
+            Controls.Add(txtCreator);
+
+            Label lblArtist = new Label();
+            lblArtist.Text = "艺人(Artist)：";
+            lblArtist.AutoSize = true;
+            lblArtist.Location = new Point(18, 80);
+            Controls.Add(lblArtist);
+
+            txtArtist = new TextBox();
+            txtArtist.Name = "txtArtist";
+            txtArtist.Text = "Various Artists";
+            txtArtist.Location = new Point(96, 76);
+            txtArtist.Size = new Size(300, 23);
+            Controls.Add(txtArtist);
+
+            Label lblTags = new Label();
+            lblTags.Text = "标签(Tags)：";
+            lblTags.AutoSize = true;
+            lblTags.Location = new Point(416, 80);
+            Controls.Add(lblTags);
+
+            txtTags = new TextBox();
+            txtTags.Name = "txtTags";
+            txtTags.Location = new Point(494, 76);
+            txtTags.Size = new Size(188, 23);
+            Controls.Add(txtTags);
+
+            Label info = new Label();
+            info.Text = "曲包内所有谱面：Creator=上方用户名（留空=1）、BeatmapID=0、BeatmapSetID=-1；默认难度名 = 谱师_歌名_原难度名（可逐个修改）。";
+            info.AutoSize = true;
+            info.ForeColor = Color.FromArgb(120, 126, 140);
+            info.Location = new Point(18, 106);
+            Controls.Add(info);
+
+            Label lblList = new Label();
+            lblList.Text = "谱面与新难度名对应（左侧为原谱面 [原难度名]，右侧为可编辑的新难度名）：";
+            lblList.AutoSize = true;
+            lblList.Location = new Point(18, 134);
+            Controls.Add(lblList);
+
+            listPanel = new Panel();
+            listPanel.Name = "packList";
+            listPanel.Location = new Point(18, 158);
+            listPanel.Size = new Size(664, 372);
+            listPanel.AutoScroll = true;
+            listPanel.BorderStyle = BorderStyle.FixedSingle;
+            Controls.Add(listPanel);
+
+            for (int i = 0; i < maps.Count; i++)
+            {
+                BeatmapInfo bi = maps[i];
+                Panel row = new Panel();
+                row.Name = "packRow" + i;
+                row.Location = new Point(0, i * 30);
+                row.Size = new Size(630, 28);
+
+                Label orig = new Label();
+                orig.AutoSize = false;
+                orig.AutoEllipsis = true;
+                orig.Location = new Point(2, 5);
+                orig.Size = new Size(296, 20);
+                orig.Text = (bi.DisplayTitle ?? "") + " [" + (bi.Version ?? "") + "] →";
+                row.Controls.Add(orig);
+
+                TextBox tb = new TextBox();
+                tb.Name = "txtVer" + i;
+                tb.Location = new Point(304, 2);
+                tb.Size = new Size(318, 23);
+                tb.Text = CombineUtil.DefaultPackVersion(bi);
+                row.Controls.Add(tb);
+                verBoxes.Add(tb);
+                listPanel.Controls.Add(row);
+            }
+
+            Label foot = new Label();
+            foot.Text = "另生成 delete.mp3（时长 = 所有歌曲中最长 + 5 秒）与 delete.osu（难度名 delete，音频末尾放一个 note），上传谱包时把它当作空白音频难度选择。\r\n新文件夹生成在 osu! 目录\\Songs\\<曲包名>（重名自动加 (2)…）。";
+            foot.AutoSize = false;
+            foot.Location = new Point(18, 540);
+            foot.Size = new Size(664, 44);
+            foot.ForeColor = Color.FromArgb(100, 106, 120);
+            Controls.Add(foot);
+
+            Button btnOk = new Button();
+            btnOk.Name = "btnPackOk";
+            btnOk.Text = "确定";
+            btnOk.Location = new Point(514, 668);
+            btnOk.Size = new Size(84, 30);
+            btnOk.Click += new EventHandler(btnOk_Click);
+            Controls.Add(btnOk);
+
+            Button btnCancel = new Button();
+            btnCancel.Text = "取消";
+            btnCancel.Location = new Point(606, 668);
+            btnCancel.Size = new Size(76, 30);
+            btnCancel.DialogResult = DialogResult.Cancel;
+            Controls.Add(btnCancel);
+
+            AcceptButton = btnOk;
+            CancelButton = btnCancel;
+
+            float s = 1f;
+            using (Graphics g = CreateGraphics()) s = g.DpiX / 96f;
+            if (s > 1.02f)
+            {
+                SuspendLayout();
+                ClientSize = new Size((int)Math.Round(ClientSize.Width * s), (int)Math.Round(ClientSize.Height * s));
+                ScaleTree(this, s);
+                ResumeLayout(true);
+            }
+            UiTheme.Apply(this);
+        }
+
+        private void btnOk_Click(object sender, EventArgs e)
+        {
+            string packName = CombineUtil.OneLine(txtPackName.Text);
+            if (packName.Length == 0)
+            {
+                MessageBox.Show("请填写曲包名。", "曲包打包", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                txtPackName.Focus();
+                return;
+            }
+            PackOptions opt = new PackOptions();
+            opt.PackName = packName;
+            opt.Creator = CombineUtil.OneLine(txtCreator.Text);
+            opt.Artist = CombineUtil.OneLine(txtArtist.Text);
+            opt.Tags = CombineUtil.OneLine(txtTags.Text);
+            HashSet<string> used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < maps.Count; i++)
+            {
+                string v = CombineUtil.OneLine(i < verBoxes.Count ? verBoxes[i].Text : "");
+                if (v.Length == 0) v = CombineUtil.DefaultPackVersion(maps[i]);
+                string b = v;
+                int k = 2;
+                while (!used.Add(v)) { v = b + " (" + k.ToString(CultureInfo.InvariantCulture) + ")"; k++; }
+                PackEntry en = new PackEntry();
+                en.Map = maps[i];
+                en.NewVersion = v;
+                opt.Entries.Add(en);
+            }
+            Options = opt;
+            DialogResult = DialogResult.OK;
+        }
+
+        public static PackOptions Choose(IWin32Window owner, List<BeatmapInfo> maps)
+        {
+            using (PackDialog d = new PackDialog(maps))
+            {
+                if (d.ShowDialog(owner) != DialogResult.OK) return null;
+                return d.Options;
+            }
+        }
+    }
+
+    // =====================================================================
+    // 段位合成对话框
+    // =====================================================================
+    internal sealed class DanDialog : Form
+    {
+        private TextBox txtDanTitle, txtDanVer, txtDanCreator, txtDanTags, txtRestAudio;
+        private NumericUpDown nudRestSec;
+        private CheckBox chkFadeIn, chkFadeOut;
+        private NumericUpDown nudFadeInSec, nudFadeInPct, nudFadeOutSec, nudFadeOutPct;
+        private Button btnRestBrowse, btnRestClear, btnUp, btnDown;
+        private ListView lvOrder;
+        private readonly List<BeatmapInfo> maps;
+        private readonly List<BeatmapInfo> order = new List<BeatmapInfo>();
+        private string restPath = "";
+        public DanOptions Options;
+
+        private static void ScaleTree(Control parent, float s)
+        {
+            foreach (Control c in parent.Controls)
+            {
+                bool autoSized = c.AutoSize && (c is Label || c is CheckBox || c is RadioButton);
+                if (!autoSized) c.Size = new Size((int)Math.Round(c.Width * s), (int)Math.Round(c.Height * s));
+                c.Location = new Point((int)Math.Round(c.Left * s), (int)Math.Round(c.Top * s));
+                ScaleTree(c, s);
+            }
+        }
+
+        public DanDialog(List<BeatmapInfo> mapsIn)
+        {
+            maps = mapsIn ?? new List<BeatmapInfo>();
+            for (int i = 0; i < maps.Count; i++) order.Add(maps[i]);
+            Text = "合成段位";
+            Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
+            AutoScaleMode = AutoScaleMode.None;
+            ClientSize = new Size(720, 660);
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterParent;
+            BackColor = Color.FromArgb(245, 247, 250);
+
+            Label head = new Label();
+            head.Text = "合成段位（按下面顺序拼接所选谱面，生成新音频与新 .osu；原谱面不变）";
+            head.AutoSize = true;
+            head.Location = new Point(18, 14);
+            Controls.Add(head);
+
+            Label lblTitle = new Label();
+            lblTitle.Text = "曲名：";
+            lblTitle.AutoSize = true;
+            lblTitle.Location = new Point(18, 50);
+            Controls.Add(lblTitle);
+
+            txtDanTitle = new TextBox();
+            txtDanTitle.Name = "txtDanTitle";
+            txtDanTitle.Text = "Dan";
+            txtDanTitle.Location = new Point(70, 46);
+            txtDanTitle.Size = new Size(268, 23);
+            Controls.Add(txtDanTitle);
+
+            Label lblVer = new Label();
+            lblVer.Text = "难度名：";
+            lblVer.AutoSize = true;
+            lblVer.Location = new Point(352, 50);
+            Controls.Add(lblVer);
+
+            txtDanVer = new TextBox();
+            txtDanVer.Name = "txtDanVer";
+            txtDanVer.Text = "Dan";
+            txtDanVer.Location = new Point(418, 46);
+            txtDanVer.Size = new Size(284, 23);
+            Controls.Add(txtDanVer);
+
+            Label lblCreator = new Label();
+            lblCreator.Text = "谱师：";
+            lblCreator.AutoSize = true;
+            lblCreator.Location = new Point(18, 82);
+            Controls.Add(lblCreator);
+
+            txtDanCreator = new TextBox();
+            txtDanCreator.Name = "txtDanCreator";
+            txtDanCreator.Location = new Point(70, 78);
+            txtDanCreator.Size = new Size(150, 23);
+            Controls.Add(txtDanCreator);
+
+            Label lblTags = new Label();
+            lblTags.Text = "标签(Tags)：";
+            lblTags.AutoSize = true;
+            lblTags.Location = new Point(238, 82);
+            Controls.Add(lblTags);
+
+            txtDanTags = new TextBox();
+            txtDanTags.Name = "txtDanTags";
+            txtDanTags.Location = new Point(318, 78);
+            txtDanTags.Size = new Size(384, 23);
+            Controls.Add(txtDanTags);
+
+            Label lblRest = new Label();
+            lblRest.Text = "休息段时长(秒)：";
+            lblRest.AutoSize = true;
+            lblRest.Location = new Point(18, 116);
+            Controls.Add(lblRest);
+
+            nudRestSec = new NumericUpDown();
+            nudRestSec.Name = "nudRestSec";
+            nudRestSec.DecimalPlaces = 1;
+            nudRestSec.Minimum = 0;
+            nudRestSec.Maximum = 600;
+            nudRestSec.Increment = 0.5M;
+            nudRestSec.Value = 5.0M;
+            nudRestSec.Location = new Point(130, 112);
+            nudRestSec.Size = new Size(64, 23);
+            Controls.Add(nudRestSec);
+
+            Label lblRestAudio = new Label();
+            lblRestAudio.Text = "休息音频：";
+            lblRestAudio.AutoSize = true;
+            lblRestAudio.Location = new Point(368, 116);
+            Controls.Add(lblRestAudio);
+
+            txtRestAudio = new TextBox();
+            txtRestAudio.Name = "txtRestAudio";
+            txtRestAudio.ReadOnly = true;
+            txtRestAudio.Location = new Point(446, 112);
+            txtRestAudio.Size = new Size(150, 23);
+            Controls.Add(txtRestAudio);
+
+            btnRestBrowse = new Button();
+            btnRestBrowse.Name = "btnRestBrowse";
+            btnRestBrowse.Text = "…";
+            btnRestBrowse.Location = new Point(602, 110);
+            btnRestBrowse.Size = new Size(40, 26);
+            btnRestBrowse.Click += btnRestBrowse_Click;
+            Controls.Add(btnRestBrowse);
+
+            btnRestClear = new Button();
+            btnRestClear.Name = "btnRestClear";
+            btnRestClear.Text = "清除";
+            btnRestClear.Location = new Point(646, 110);
+            btnRestClear.Size = new Size(52, 26);
+            btnRestClear.Click += btnRestClear_Click;
+            Controls.Add(btnRestClear);
+
+            Label lblRestHint = new Label();
+            lblRestHint.Text = "默认每段之间插入 5 秒；设置自定义休息音频后，休息段长度以该音频实际时长为准。";
+            lblRestHint.AutoSize = true;
+            lblRestHint.ForeColor = Color.FromArgb(120, 126, 140);
+            lblRestHint.Location = new Point(18, 144);
+            Controls.Add(lblRestHint);
+
+            Label lblFade = new Label();
+            lblFade.Text = "渐入 / 渐出（作用于合成后的整首音频；音量 % 0=静音，100=不衰减）：";
+            lblFade.AutoSize = true;
+            lblFade.ForeColor = Color.FromArgb(120, 126, 140);
+            lblFade.Location = new Point(18, 170);
+            Controls.Add(lblFade);
+
+            chkFadeIn = new CheckBox();
+            chkFadeIn.Name = "chkFadeIn";
+            chkFadeIn.Text = "渐入";
+            chkFadeIn.AutoSize = true;
+            chkFadeIn.Location = new Point(18, 195);
+            Controls.Add(chkFadeIn);
+
+            Label lblFiDur = new Label();
+            lblFiDur.Text = "时长(秒)";
+            lblFiDur.AutoSize = true;
+            lblFiDur.Location = new Point(80, 199);
+            Controls.Add(lblFiDur);
+
+            nudFadeInSec = new NumericUpDown();
+            nudFadeInSec.Name = "nudFadeInSec";
+            nudFadeInSec.DecimalPlaces = 1;
+            nudFadeInSec.Minimum = 0;
+            nudFadeInSec.Maximum = 600;
+            nudFadeInSec.Increment = 0.5M;
+            nudFadeInSec.Value = 2.0M;
+            nudFadeInSec.Location = new Point(140, 194);
+            nudFadeInSec.Size = new Size(60, 23);
+            Controls.Add(nudFadeInSec);
+
+            Label lblFiPct = new Label();
+            lblFiPct.Text = "起始音量(%)";
+            lblFiPct.AutoSize = true;
+            lblFiPct.Location = new Point(208, 199);
+            Controls.Add(lblFiPct);
+
+            nudFadeInPct = new NumericUpDown();
+            nudFadeInPct.Name = "nudFadeInPct";
+            nudFadeInPct.DecimalPlaces = 0;
+            nudFadeInPct.Minimum = 0;
+            nudFadeInPct.Maximum = 100;
+            nudFadeInPct.Increment = 5;
+            nudFadeInPct.Value = 0;
+            nudFadeInPct.Location = new Point(290, 194);
+            nudFadeInPct.Size = new Size(56, 23);
+            Controls.Add(nudFadeInPct);
+
+            Label lblFiHint = new Label();
+            lblFiHint.Text = "0=从静音渐入，100=无渐入";
+            lblFiHint.AutoSize = true;
+            lblFiHint.ForeColor = Color.FromArgb(120, 126, 140);
+            lblFiHint.Location = new Point(356, 199);
+            Controls.Add(lblFiHint);
+
+            chkFadeOut = new CheckBox();
+            chkFadeOut.Name = "chkFadeOut";
+            chkFadeOut.Text = "渐出";
+            chkFadeOut.AutoSize = true;
+            chkFadeOut.Location = new Point(18, 229);
+            Controls.Add(chkFadeOut);
+
+            Label lblFoDur = new Label();
+            lblFoDur.Text = "时长(秒)";
+            lblFoDur.AutoSize = true;
+            lblFoDur.Location = new Point(80, 233);
+            Controls.Add(lblFoDur);
+
+            nudFadeOutSec = new NumericUpDown();
+            nudFadeOutSec.Name = "nudFadeOutSec";
+            nudFadeOutSec.DecimalPlaces = 1;
+            nudFadeOutSec.Minimum = 0;
+            nudFadeOutSec.Maximum = 600;
+            nudFadeOutSec.Increment = 0.5M;
+            nudFadeOutSec.Value = 2.0M;
+            nudFadeOutSec.Location = new Point(140, 228);
+            nudFadeOutSec.Size = new Size(60, 23);
+            Controls.Add(nudFadeOutSec);
+
+            Label lblFoPct = new Label();
+            lblFoPct.Text = "结束音量(%)";
+            lblFoPct.AutoSize = true;
+            lblFoPct.Location = new Point(208, 233);
+            Controls.Add(lblFoPct);
+
+            nudFadeOutPct = new NumericUpDown();
+            nudFadeOutPct.Name = "nudFadeOutPct";
+            nudFadeOutPct.DecimalPlaces = 0;
+            nudFadeOutPct.Minimum = 0;
+            nudFadeOutPct.Maximum = 100;
+            nudFadeOutPct.Increment = 5;
+            nudFadeOutPct.Value = 0;
+            nudFadeOutPct.Location = new Point(290, 228);
+            nudFadeOutPct.Size = new Size(56, 23);
+            Controls.Add(nudFadeOutPct);
+
+            Label lblFoHint = new Label();
+            lblFoHint.Text = "0=渐出到静音，100=无渐出";
+            lblFoHint.AutoSize = true;
+            lblFoHint.ForeColor = Color.FromArgb(120, 126, 140);
+            lblFoHint.Location = new Point(356, 233);
+            Controls.Add(lblFoHint);
+
+            chkFadeIn.CheckedChanged += delegate { SyncFadeEnabled(); };
+            chkFadeOut.CheckedChanged += delegate { SyncFadeEnabled(); };
+            SyncFadeEnabled();
+
+            Label lblOrder = new Label();
+            lblOrder.Text = "顺序与所选谱面（2 个以上；用上移/下移调整拼接顺序）：";
+            lblOrder.AutoSize = true;
+            lblOrder.Location = new Point(18, 262);
+            Controls.Add(lblOrder);
+
+            lvOrder = new ListView();
+            lvOrder.Name = "lvOrder";
+            lvOrder.Location = new Point(18, 286);
+            lvOrder.Size = new Size(684, 224);
+            lvOrder.View = View.Details;
+            lvOrder.FullRowSelect = true;
+            lvOrder.HideSelection = false;
+            lvOrder.MultiSelect = false;
+            lvOrder.Columns.Add("#", 40);
+            lvOrder.Columns.Add("谱面", 380);
+            lvOrder.Columns.Add("难度", 240);
+            Controls.Add(lvOrder);
+
+            btnUp = new Button();
+            btnUp.Name = "btnOrderUp";
+            btnUp.Text = "上移";
+            btnUp.Location = new Point(18, 516);
+            btnUp.Size = new Size(70, 26);
+            btnUp.Click += btnUp_Click;
+            Controls.Add(btnUp);
+
+            btnDown = new Button();
+            btnDown.Name = "btnOrderDown";
+            btnDown.Text = "下移";
+            btnDown.Location = new Point(94, 516);
+            btnDown.Size = new Size(70, 26);
+            btnDown.Click += btnDown_Click;
+            Controls.Add(btnDown);
+
+            Label lblOrderHint = new Label();
+            lblOrderHint.Text = "第一行先播放，休息段插在相邻两首之间。";
+            lblOrderHint.AutoSize = true;
+            lblOrderHint.ForeColor = Color.FromArgb(120, 126, 140);
+            lblOrderHint.Location = new Point(176, 521);
+            Controls.Add(lblOrderHint);
+
+            Label lblInfo = new Label();
+            lblInfo.Text = "合成 timing：每条红线下自动补一条绿线（SV = 最高 BPM ÷ 该段 BPM，如 x1.0、x1.3…），保证全程统一流速；各谱面 timing/物件按音频时长平移。\r\nBeatmapID=0、BeatmapSetID=-1，可直接上传；合成音频由各谱面音频 + 休息段依次拼接（ffmpeg）。";
+            lblInfo.AutoSize = false;
+            lblInfo.Location = new Point(18, 550);
+            lblInfo.Size = new Size(684, 40);
+            lblInfo.ForeColor = Color.FromArgb(100, 106, 120);
+            Controls.Add(lblInfo);
+
+            Button btnOk = new Button();
+            btnOk.Name = "btnDanOk";
+            btnOk.Text = "确定";
+            btnOk.Location = new Point(530, 616);
+            btnOk.Size = new Size(84, 30);
+            btnOk.Click += btnOk_Click;
+            Controls.Add(btnOk);
+
+            Button btnCancel = new Button();
+            btnCancel.Text = "取消";
+            btnCancel.Location = new Point(624, 616);
+            btnCancel.Size = new Size(84, 30);
+            btnCancel.DialogResult = DialogResult.Cancel;
+            Controls.Add(btnCancel);
+
+            AcceptButton = btnOk;
+            CancelButton = btnCancel;
+
+            RefreshOrder();
+
+            float s = 1f;
+            using (Graphics g = CreateGraphics()) s = g.DpiX / 96f;
+            if (s > 1.02f)
+            {
+                SuspendLayout();
+                ClientSize = new Size((int)Math.Round(ClientSize.Width * s), (int)Math.Round(ClientSize.Height * s));
+                ScaleTree(this, s);
+                for (int i = 0; i < lvOrder.Columns.Count; i++)
+                    lvOrder.Columns[i].Width = (int)Math.Round(lvOrder.Columns[i].Width * s);
+                ResumeLayout(true);
+            }
+            UiTheme.Apply(this);
+        }
+
+        private void RefreshOrder()
+        {
+            lvOrder.BeginUpdate();
+            lvOrder.Items.Clear();
+            for (int i = 0; i < order.Count; i++)
+            {
+                ListViewItem it = new ListViewItem((i + 1).ToString(CultureInfo.InvariantCulture));
+                it.SubItems.Add(order[i].DisplayTitle ?? "");
+                it.SubItems.Add(order[i].Version ?? "");
+                lvOrder.Items.Add(it);
+            }
+            lvOrder.EndUpdate();
+        }
+
+        private void MoveSelected(int delta)
+        {
+            if (lvOrder.SelectedIndices.Count == 0) return;
+            int i = lvOrder.SelectedIndices[0];
+            int j = i + delta;
+            if (j < 0 || j >= order.Count) return;
+            BeatmapInfo tmp = order[i];
+            order[i] = order[j];
+            order[j] = tmp;
+            RefreshOrder();
+            lvOrder.Items[j].Selected = true;
+            lvOrder.Items[j].Focused = true;
+        }
+
+        private void btnUp_Click(object sender, EventArgs e) { MoveSelected(-1); }
+        private void btnDown_Click(object sender, EventArgs e) { MoveSelected(1); }
+
+        private void btnRestBrowse_Click(object sender, EventArgs e)
+        {
+            using (OpenFileDialog d = new OpenFileDialog())
+            {
+                d.Title = "选择休息段音频";
+                d.Filter = "音频文件|*.mp3;*.ogg;*.wav;*.flac;*.m4a|所有文件|*.*";
+                if (d.ShowDialog(this) != DialogResult.OK) return;
+                restPath = d.FileName;
+                txtRestAudio.Text = restPath;
+                nudRestSec.Enabled = false;
+            }
+        }
+
+        private void btnRestClear_Click(object sender, EventArgs e)
+        {
+            restPath = "";
+            txtRestAudio.Text = "";
+            nudRestSec.Enabled = true;
+        }
+
+        private void SyncFadeEnabled()
+        {
+            bool fi = chkFadeIn != null && chkFadeIn.Checked;
+            bool fo = chkFadeOut != null && chkFadeOut.Checked;
+            if (nudFadeInSec != null) nudFadeInSec.Enabled = fi;
+            if (nudFadeInPct != null) nudFadeInPct.Enabled = fi;
+            if (nudFadeOutSec != null) nudFadeOutSec.Enabled = fo;
+            if (nudFadeOutPct != null) nudFadeOutPct.Enabled = fo;
+        }
+
+        private void btnOk_Click(object sender, EventArgs e)
+        {
+            string title = CombineUtil.OneLine(txtDanTitle.Text);
+            if (title.Length == 0)
+            {
+                MessageBox.Show("请填写曲名。", "合成段位", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                txtDanTitle.Focus();
+                return;
+            }
+            string version = CombineUtil.OneLine(txtDanVer.Text);
+            if (version.Length == 0) version = "Dan";
+            DanOptions opt = new DanOptions();
+            opt.Title = title;
+            opt.Version = version;
+            opt.Creator = CombineUtil.OneLine(txtDanCreator.Text);
+            opt.Tags = CombineUtil.OneLine(txtDanTags.Text);
+            opt.RestSeconds = (double)nudRestSec.Value;
+            opt.RestAudioPath = restPath ?? "";
+            opt.FadeInSec = chkFadeIn.Checked ? (double)nudFadeInSec.Value : 0.0;
+            opt.FadeInPct = (int)nudFadeInPct.Value;
+            opt.FadeOutSec = chkFadeOut.Checked ? (double)nudFadeOutSec.Value : 0.0;
+            opt.FadeOutPct = (int)nudFadeOutPct.Value;
+            opt.Maps = new List<BeatmapInfo>(order);
+            Options = opt;
+            DialogResult = DialogResult.OK;
+        }
+
+        public static DanOptions Choose(IWin32Window owner, List<BeatmapInfo> maps)
+        {
+            using (DanDialog d = new DanDialog(maps))
+            {
+                if (d.ShowDialog(owner) != DialogResult.OK) return null;
+                return d.Options;
+            }
+        }
+    }
+}

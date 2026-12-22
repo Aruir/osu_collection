@@ -1768,7 +1768,7 @@ namespace OsuFilterSync
     internal sealed class MainForm : Form
     {
         private TextBox txtPath, txtColl, txtSearch, txtRcSearch, txtLnSearch;
-        private Button btnBrowse, btnScan, btnAnalyze, btnSync, btnKeySelect, btnInject, btnConvert, btnSpeedBatch, btnConvertCur, btnSpeedCur, btnZoomOut, btnZoomIn, btnSelectAll, btnClearSel;
+        private Button btnBrowse, btnScan, btnAnalyze, btnSync, btnKeySelect, btnInject, btnConvert, btnSpeedBatch, btnConvertCur, btnSpeedCur, btnPack, btnDan, btnZoomOut, btnZoomIn, btnSelectAll, btnClearSel;
         private CheckBox chkAuto, chkOnlyAnalyzed, chkGameHook;
         private ComboBox cboLnMin, cboLnMax, cboStarMin, cboStarMax;
         private ComboBox cboRcMinOp, cboRcMinVal, cboRcMaxOp, cboRcMaxVal;
@@ -1968,10 +1968,14 @@ namespace OsuFilterSync
             btnAnalyze = MakeButton("btnAnalyze", "分析当前列表（Mixed）", 134, 138, 200, 34);
             btnConvert = MakeButton("btnConvert", "转化谱面…", 340, 138, 110, 34);
             btnSpeedBatch = MakeButton("btnSpeedBatch", "倍速谱面…", 456, 138, 150, 34);
+            btnPack = MakeButton("btnPack", "曲包打包…", 612, 138, 110, 34);
+            btnDan = MakeButton("btnDan", "合成段位…", 728, 138, 110, 34);
             Controls.Add(btnScan);
             Controls.Add(btnAnalyze);
             Controls.Add(btnConvert);
             Controls.Add(btnSpeedBatch);
+            Controls.Add(btnPack);
+            Controls.Add(btnDan);
 
             prg = new UiTheme.ThemeProgressBar();
             prg.Name = "prg";
@@ -2126,7 +2130,7 @@ namespace OsuFilterSync
             lst.Columns.Add("LN难度", 92);
             Controls.Add(lst);
 
-            Label hint = MakeLabel("lblHint", "提示：条件即时筛选；勾选后「同步」「转化谱面…」「倍速谱面…」只处理勾选谱面（列表上方可全选/清空）；「转化/倍速当前谱面」针对游戏当前选中谱面，新谱面自动加入并分析。\r\n自动同步与实时筛选按当前筛选结果全部生效；右上角可缩放（Ctrl+0 复位）、「置顶」保持窗口最前、「简化」一键切小窗（Esc 退出）；星数/键型/难度筛选需先点「分析当前列表（Mixed）」。", 18, 768, false);
+            Label hint = MakeLabel("lblHint", "提示：条件即时筛选；勾选后「同步」「转化谱面…」「倍速谱面…」「曲包打包…」「合成段位…」只处理勾选谱面（列表上方可全选/清空）；「转化/倍速当前谱面」针对游戏当前选中谱面，新谱面自动加入并分析。\r\n自动同步与实时筛选按当前筛选结果全部生效；右上角可缩放（Ctrl+0 复位）、「置顶」保持窗口最前、「简化」一键切小窗（Esc 退出）；星数/键型/难度筛选需先点「分析当前列表（Mixed）」。", 18, 768, false);
             hint.Size = new Size(984, 46);
             hint.ForeColor = Color.FromArgb(120, 126, 140);
             Controls.Add(hint);
@@ -2164,6 +2168,8 @@ namespace OsuFilterSync
             btnSync.Click += btnSync_Click;
             btnConvert.Click += btnConvert_Click;
             btnSpeedBatch.Click += btnSpeedBatch_Click;
+            btnPack.Click += btnPack_Click;
+            btnDan.Click += btnDan_Click;
             btnConvertCur.Click += btnConvertCur_Click;
             btnSpeedCur.Click += btnSpeedCur_Click;
             btnSelectAll.Click += btnSelectAll_Click;
@@ -2304,6 +2310,8 @@ namespace OsuFilterSync
             btnSync.Enabled = !busy && allItems != null && selectedMd5s.Count > 0;
             btnConvert.Enabled = !busy && allItems != null && selectedMd5s.Count > 0;
             btnSpeedBatch.Enabled = !busy && allItems != null && selectedMd5s.Count > 0;
+            btnPack.Enabled = !busy && allItems != null && selectedMd5s.Count > 0;
+            btnDan.Enabled = !busy && allItems != null && selectedMd5s.Count > 0;
             btnSelectAll.Enabled = !busy && allItems != null && results != null && results.Count > 0;
             btnClearSel.Enabled = !busy && selectedMd5s.Count > 0;
             btnConvertCur.Enabled = !busy && currentGameMap != null;
@@ -3236,11 +3244,12 @@ namespace OsuFilterSync
             PutCtrl("lblOsuStatus", pathX, 60, 0, 4);
 
             x = DPI(10);
-            x = PutCtrlH("btnScan", x, 86, 96, 28, 4);
-            x = PutCtrlH("btnAnalyze", x, 86, 150, 28, 4);
-            x = PutCtrlH("btnConvert", x, 86, 96, 28, 4);
-            Control bsb = CtlByName("btnSpeedBatch");
-            if (bsb != null) { bsb.Location = new Point(x, DPI(86)); bsb.Size = new Size(W - DPI(10) - x, DPI(28)); }
+            x = PutCtrlH("btnScan", x, 86, 74, 28, 4);
+            x = PutCtrlH("btnAnalyze", x, 86, 118, 28, 4);
+            x = PutCtrlH("btnConvert", x, 86, 70, 28, 4);
+            x = PutCtrlH("btnSpeedBatch", x, 86, 70, 28, 4);
+            x = PutCtrlH("btnPack", x, 86, 66, 28, 4);
+            x = PutCtrlH("btnDan", x, 86, 66, 28, 0);
 
             x = DPI(10);
             x = PutCtrlH("btnInject", x, 120, 112, 26, 8);
@@ -3689,6 +3698,180 @@ namespace OsuFilterSync
                 return;
             }
             SpeedMaps(sel);
+        }
+
+        private void btnPack_Click(object sender, EventArgs e)
+        {
+            if (busy) return;
+            if (allItems == null)
+            {
+                MessageBox.Show("请先扫描谱面。", "曲包打包", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (selectedMd5s.Count == 0)
+            {
+                MessageBox.Show("请先在列表中勾选要打包的谱面（可用「全选」选中当前筛选出的全部谱面）。", "尚未选择谱面", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            List<BeatmapInfo> sel = SelectedMaps();
+            if (sel.Count == 0)
+            {
+                MessageBox.Show("已选谱面不在当前扫描结果中，请重新扫描或重新勾选。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            PackMaps(sel);
+        }
+
+        private void btnDan_Click(object sender, EventArgs e)
+        {
+            if (busy) return;
+            if (allItems == null)
+            {
+                MessageBox.Show("请先扫描谱面。", "合成段位", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (selectedMd5s.Count == 0)
+            {
+                MessageBox.Show("请先在列表中勾选要合成的谱面（至少 2 个，可用「全选」选中当前筛选出的全部谱面）。", "尚未选择谱面", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            List<BeatmapInfo> sel = SelectedMaps();
+            if (sel.Count == 0)
+            {
+                MessageBox.Show("已选谱面不在当前扫描结果中，请重新扫描或重新勾选。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (sel.Count < 2)
+            {
+                MessageBox.Show("合成段位至少需要勾选 2 个谱面。", "合成段位", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            DanMaps(sel);
+        }
+
+        // ---------------------------- 曲包打包 ----------------------------
+        private void PackMaps(List<BeatmapInfo> maps)
+        {
+            if (busy) return;
+            if (maps == null || maps.Count == 0)
+            {
+                MessageBox.Show("没有可打包的谱面。", "曲包打包", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            PackOptions opt = PackDialog.Choose(this, maps);
+            if (opt == null) return;
+            if (MessageBox.Show("将把 " + maps.Count + " 个谱面打包到新文件夹（原谱面不会被修改）。\n\n继续？", "确认曲包打包", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            suppressFilter = true;
+            SetBusy(true);
+            prg.Value = 0;
+            lblProgress.Text = "正在打包曲包…";
+            pendingSync = false;
+            BackgroundWorker w = new BackgroundWorker();
+            w.WorkerReportsProgress = true;
+            w.DoWork += delegate(object s2, DoWorkEventArgs e2) { e2.Result = PackBuilder.BuildPack(txtPath.Text.Trim(), opt, w); };
+            w.ProgressChanged += delegate(object s2, ProgressChangedEventArgs e2)
+            {
+                prg.Value = Math.Max(0, Math.Min(100, e2.ProgressPercentage));
+                string m = e2.UserState as string;
+                if (!string.IsNullOrEmpty(m)) lblProgress.Text = m;
+            };
+            w.RunWorkerCompleted += delegate(object s2, RunWorkerCompletedEventArgs e2)
+            {
+                suppressFilter = false;
+                if (e2.Error != null)
+                {
+                    SetBusy(false);
+                    lblProgress.Text = "曲包打包失败";
+                    MessageBox.Show("曲包打包失败：" + e2.Error.Message, "曲包打包失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+                PackOutcome o = (PackOutcome)e2.Result;
+                prg.Value = 100;
+                lblProgress.Text = string.Format("曲包打包完成：成功 {0} 个，跳过 {1} 个", o.Converted, o.Skipped);
+                StringBuilder sb = new StringBuilder();
+                if (!string.IsNullOrEmpty(o.Folder)) sb.AppendLine("曲包文件夹：" + o.Folder);
+                sb.AppendLine("打包谱面：" + o.Converted + " 个");
+                if (o.Skipped > 0) sb.AppendLine("跳过：" + o.Skipped + " 个");
+                if (o.DeleteDurationMs > 0) sb.AppendLine("delete.mp3：" + string.Format(CultureInfo.InvariantCulture, "{0:0.###}", o.DeleteDurationMs / 1000.0) + " 秒");
+                if (o.Errors.Count > 0)
+                {
+                    sb.AppendLine();
+                    for (int i = 0; i < o.Errors.Count && i < 10; i++) sb.AppendLine(o.Errors[i]);
+                }
+                sb.AppendLine();
+                sb.AppendLine("新文件夹生成在 谱面目录\\Songs\\<曲包名>（重名自动加 (2)…），含 1.osu…N.osu、对应音频/背景、delete.mp3 与 delete.osu。");
+                sb.AppendLine("新谱面会自动加入本软件列表并分析；游戏内按 F5 刷新（或等游戏提示有新谱面后刷新）即可看到。");
+                CompleteGeneratedBatch(o.CreatedFiles, "曲包打包", "曲包打包完成", sb.ToString());
+            };
+            w.RunWorkerAsync();
+        }
+
+        // ---------------------------- 合成段位 ----------------------------
+        private void DanMaps(List<BeatmapInfo> maps)
+        {
+            if (busy) return;
+            if (maps == null || maps.Count < 2)
+            {
+                MessageBox.Show("合成段位至少需要 2 个谱面。", "合成段位", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            DanOptions opt = DanDialog.Choose(this, maps);
+            if (opt == null) return;
+            if (MessageBox.Show("将把 " + opt.Maps.Count + " 个谱面按顺序合成一个段位（生成新音频与新 .osu，原谱面不会被修改）。\n\n继续？", "确认合成段位", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            suppressFilter = true;
+            SetBusy(true);
+            prg.Value = 0;
+            lblProgress.Text = "正在合成段位…";
+            pendingSync = false;
+            BackgroundWorker w = new BackgroundWorker();
+            w.WorkerReportsProgress = true;
+            w.DoWork += delegate(object s2, DoWorkEventArgs e2) { e2.Result = DanBuilder.Build(txtPath.Text.Trim(), opt, w); };
+            w.ProgressChanged += delegate(object s2, ProgressChangedEventArgs e2)
+            {
+                prg.Value = Math.Max(0, Math.Min(100, e2.ProgressPercentage));
+                string m = e2.UserState as string;
+                if (!string.IsNullOrEmpty(m)) lblProgress.Text = m;
+            };
+            w.RunWorkerCompleted += delegate(object s2, RunWorkerCompletedEventArgs e2)
+            {
+                suppressFilter = false;
+                if (e2.Error != null)
+                {
+                    SetBusy(false);
+                    lblProgress.Text = "合成段位失败";
+                    MessageBox.Show("合成段位失败：" + e2.Error.Message, "合成段位失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+                DanOutcome o = (DanOutcome)e2.Result;
+                prg.Value = 100;
+                lblProgress.Text = string.Format("合成段位完成：合并 {0} 个，跳过 {1} 个", o.Merged, o.Skipped);
+                StringBuilder sb = new StringBuilder();
+                if (!string.IsNullOrEmpty(o.Folder)) sb.AppendLine("段位文件夹：" + o.Folder);
+                sb.AppendLine("合并谱面：" + o.Merged + " 个");
+                if (o.Skipped > 0) sb.AppendLine("跳过：" + o.Skipped + " 个");
+                sb.AppendLine("总时长：" + string.Format(CultureInfo.InvariantCulture, "{0:0.###}", o.TotalMs / 1000.0) + " 秒（基准 BPM：" + string.Format(CultureInfo.InvariantCulture, "{0:0.##}", o.BaseBpm) + "）");
+                if (o.FadeInSec > 0 || o.FadeOutSec > 0)
+                {
+                    string fade = "";
+                    if (o.FadeInSec > 0) fade += "渐入 " + string.Format(CultureInfo.InvariantCulture, "{0:0.###}", o.FadeInSec) + " 秒（起始音量 " + o.FadeInPct + "%）";
+                    if (o.FadeOutSec > 0)
+                    {
+                        if (fade.Length > 0) fade += "；";
+                        fade += "渐出 " + string.Format(CultureInfo.InvariantCulture, "{0:0.###}", o.FadeOutSec) + " 秒（结束音量 " + o.FadeOutPct + "%）";
+                    }
+                    sb.AppendLine(fade);
+                }
+                if (o.Errors.Count > 0)
+                {
+                    sb.AppendLine();
+                    for (int i = 0; i < o.Errors.Count && i < 10; i++) sb.AppendLine(o.Errors[i]);
+                }
+                sb.AppendLine();
+                sb.AppendLine("段位内含 audio.mp3 与合成 .osu（BeatmapID=0、BeatmapSetID=-1，可直接上传）。");
+                sb.AppendLine("新谱面会自动加入本软件列表并分析；游戏内按 F5 刷新（或等游戏提示有新谱面后刷新）即可看到。");
+                CompleteGeneratedBatch(o.CreatedFiles, "合成段位", "合成段位完成", sb.ToString());
+            };
+            w.RunWorkerAsync();
         }
 
         // ---------------------------- 倍速谱面 ----------------------------

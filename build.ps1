@@ -6,7 +6,7 @@ if (-not (Test-Path -LiteralPath $csc)) { throw "找不到 csc.exe: $csc" }
 $exe = Join-Path $root 'osu_filter_sync.exe'
 Push-Location $root
 try {
-& $csc /nologo /target:winexe /optimize+ /platform:anycpu /codepage:65001 "/win32icon:$root\app.ico" "/win32manifest:$root\app.manifest" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll "/out:$exe" "$root\Program.cs" "$root\Convert.cs" "$root\Speed.cs" "$root\Theme.cs"
+& $csc /nologo /target:winexe /optimize+ /platform:anycpu /codepage:65001 "/win32icon:$root\app.ico" "/win32manifest:$root\app.manifest" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll "/out:$exe" "$root\Program.cs" "$root\Convert.cs" "$root\Speed.cs" "$root\Theme.cs" "$root\Combine.cs"
     if ($LASTEXITCODE -ne 0) { throw "编译失败 (csc exit $LASTEXITCODE)" }
 } finally {
     Pop-Location
