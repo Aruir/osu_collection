@@ -36,11 +36,14 @@ SOFTWARE.
 `analyzer/js/` 内还包含（经 LeoBlack ManiaMapAnalyser 集成）：
 
 - Sunny rework / Star-Rating-Rebirth（https://github.com/sunnyxxy/Star-Rating-Rebirth）
-- Etterna / MinaCalc（相关版本 WASM 与加载器）
-- Interlude、Companella（含 `onnxruntime-common`）
+- Etterna / MinaCalc（https://github.com/etternagame/etterna，MIT；WASM 与加载器）
+- Interlude（https://github.com/YAVSRG/YAVSRG）
+- Companella（https://github.com/Leinadix/companella）
+- XDC1（https://github.com/TheBagelOfMan/xdc1，MIT）
+- simfile-parser（https://github.com/noahm/simfile-parser，MIT，声明见 `js/parser/vendor/simfile-parser/NOTICE.md`）
+- onnxruntime（https://github.com/microsoft/onnxruntime，MIT，含 `node_modules/onnxruntime-common`）
 
-这些组件的许可与版权归各自作者所有；本仓库未修改其源码，也未在本仓库中直接分发它们。
-如将 `analyzer/js/` 放入发布包 zip 资产，请自行确认并满足各上游许可要求。
+这些组件的许可与版权归各自作者所有。本项目未修改 `analyzer/js/` 的任何源码；源码仓库不包含它们，发布包按原样附带。
 
 ## Lib.Harmony
 
@@ -55,4 +58,5 @@ SOFTWARE.
 
 - **osu! stable**：https://osu.ppy.sh/ （本软件仅读取其目录与进程，不包含其代码）
 - **Node.js**：分析功能需要（MIT 等许可）。Release 包内附带便携版 `node\node.exe`（许可文本见 `node\LICENSE.txt`），源码仓库不含该二进制。
+- **tosu**：https://github.com/tosuapp/tosu （游戏内搜索面板以 tosu 插件形式运行；未分发也未修改 tosu）
 - **ffmpeg**：倍速功能需要（按其构建可选 LGPL/GPL 许可；本项目仅通过命令行调用，未分发二进制）。

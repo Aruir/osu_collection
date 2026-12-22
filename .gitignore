@@ -16,6 +16,11 @@
 /selected.txt
 /hook_log.txt
 /ui_zoom.txt
+/overlay.ini
+/osu_dir.txt
+/tosu_dir.txt
+/overlay_cursor.ini
+/analyzer_manifest_*.txt
 /theme_dbg.txt
 /error.log
 

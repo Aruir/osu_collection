@@ -359,7 +359,9 @@ namespace OsuFilterSync
             if (bi == null || string.IsNullOrEmpty(bi.Md5)) return;
             EnsureCache();
             AnalyzerItem it;
-            if (cache.TryGetValue(bi.Md5.ToLowerInvariant(), out it))
+            bool hit;
+            lock (cacheLock) hit = cache.TryGetValue(bi.Md5.ToLowerInvariant(), out it); // 后台分析可能正在写
+            if (hit)
             {
                 bi.Analyzed = true;
                 bi.SunnyStar = it.Star;
@@ -372,12 +374,17 @@ namespace OsuFilterSync
             }
         }
 
+        private static Dictionary<string, AnalyzerItem> SnapshotCache()
+        {
+            lock (cacheLock) return new Dictionary<string, AnalyzerItem>(cache, StringComparer.Ordinal);
+        }
+
         private static void SaveCache()
         {
             try
             {
                 List<string> lines = new List<string>();
-                foreach (KeyValuePair<string, AnalyzerItem> kv in cache)
+                foreach (KeyValuePair<string, AnalyzerItem> kv in SnapshotCache())
                 {
                     AnalyzerItem v = kv.Value;
                     lines.Add(kv.Key + "\t" + v.Star.ToString("R", CultureInfo.InvariantCulture) + "\t" +
@@ -393,7 +400,7 @@ namespace OsuFilterSync
             catch { }
         }
 
-        private static bool RunBatch(List<BeatmapInfo> todo, List<int> pending, int[] status, AnalyzeOutcome o, BackgroundWorker worker)
+        private static bool RunBatch(List<BeatmapInfo> todo, List<int> pending, int[] status, AnalyzeOutcome o, BackgroundWorker worker, Func<bool> cancel, int threads)
         {
             StringBuilder mb = new StringBuilder();
             Dictionary<string, int> pathToGlobal = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -421,9 +428,11 @@ namespace OsuFilterSync
                 psi.RedirectStandardError = true;
                 psi.StandardOutputEncoding = new UTF8Encoding(false);
                 psi.StandardErrorEncoding = new UTF8Encoding(false);
+                if (threads > 0) psi.EnvironmentVariables["OSU_FILTER_ANALYZE_WORKERS"] = threads.ToString(CultureInfo.InvariantCulture);
                 try { p = Process.Start(psi); }
                 catch (Exception ex) { throw new InvalidOperationException("无法启动分析器 node.exe（" + psi.FileName + "）：" + ex.Message); }
                 if (p == null) throw new InvalidOperationException("无法启动分析器 node.exe（" + psi.FileName + "）。");
+                if (cancel != null) { try { p.PriorityClass = ProcessPriorityClass.Idle; } catch { } }
                 StringBuilder errBuf = new StringBuilder();
                 p.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e)
                 {
@@ -509,8 +518,13 @@ namespace OsuFilterSync
                 };
                 p.BeginOutputReadLine();
                 bool exited = false;
-                while (!(exited = p.WaitForExit(1000)))
+                while (!(exited = p.WaitForExit(cancel != null ? 200 : 1000)))
                 {
+                    if (cancel != null && cancel())
+                    {
+                        try { p.Kill(); p.WaitForExit(2000); } catch { }
+                        throw new OperationCanceledException();
+                    }
                     DateTime ld;
                     lock (lineLock) { ld = lastData; }
                     if ((DateTime.UtcNow - ld).TotalMinutes > 10)
@@ -535,7 +549,20 @@ namespace OsuFilterSync
             }
         }
 
+        private static readonly object runLock = new object();
+
         public static AnalyzeOutcome Analyze(List<BeatmapInfo> items, BackgroundWorker worker)
+        {
+            return Analyze(items, worker, null, 0);
+        }
+
+        /// <summary>cancel 不为 null = 后台分析：低优先级、threads 个线程，返回 true 时立即停止并抛 OperationCanceledException（已完成的结果保留）。</summary>
+        public static AnalyzeOutcome Analyze(List<BeatmapInfo> items, BackgroundWorker worker, Func<bool> cancel, int threads)
+        {
+            lock (runLock) return AnalyzeCore(items, worker, cancel, threads); // 同一时间只跑一个分析器；手动分析会让后台分析先停下
+        }
+
+        private static AnalyzeOutcome AnalyzeCore(List<BeatmapInfo> items, BackgroundWorker worker, Func<bool> cancel, int threads)
         {
             EnsureCache();
             AnalyzeOutcome o = new AnalyzeOutcome();
@@ -577,7 +604,8 @@ namespace OsuFilterSync
                     if (pending.Count == 0) break;
                     runs++;
                     bool progressed;
-                    try { progressed = RunBatch(todo, pending, status, o, worker); }
+                    try { progressed = RunBatch(todo, pending, status, o, worker, cancel, threads); }
+                    catch (OperationCanceledException) { throw; }
                     catch (Exception ex)
                     {
                         if (runs == 1) throw;
@@ -2156,7 +2184,7 @@ namespace OsuFilterSync
     // =====================================================================
     // 主窗体
     // =====================================================================
-    internal sealed class MainForm : Form
+    internal sealed partial class MainForm : Form
     {
         private TextBox txtPath, txtColl, txtSearch, txtRcSearch, txtLnSearch;
         private Button btnBrowse, btnScan, btnAnalyze, btnSync, btnKeySelect, btnInject, btnConvert, btnSpeedBatch, btnConvertCur, btnSpeedCur, btnPack, btnDan, btnZoomOut, btnZoomIn, btnSelectAll, btnClearSel, btnClearCond;
@@ -2238,6 +2266,7 @@ namespace OsuFilterSync
             ApplyZoom(LoadZoomSetting());
             timer.Start();
             UiTheme.Apply(this, true);
+            Shown += delegate { StartOverlay(); }; // 游戏内搜索面板（tosu 插件），见 Overlay.cs
         }
 
         // ---------------------------- UI ----------------------------
@@ -2628,6 +2657,7 @@ namespace OsuFilterSync
             timer.Tick += timer_Tick;
             FormClosing += delegate
             {
+                StopOverlay();
                 timer.Stop();
                 try { GameHook.WriteFilter(null, false); } catch { }
                 try { FilterWriter.WaitIdle(1500); } catch { }
@@ -3494,6 +3524,13 @@ namespace OsuFilterSync
             try { if (!IsDisposed) Show(); } catch { }
         }
 
+        /// <summary>hook 是否在线（4 秒内有心跳）。不在线时无法知道是否正在打图。</summary>
+        private bool GameStateKnown()
+        {
+            try { return File.Exists(GameStatePath) && (DateTime.UtcNow - File.GetLastWriteTimeUtc(GameStatePath)).TotalMilliseconds <= 4000; }
+            catch { return false; }
+        }
+
         private bool IsGamePlaying()
         {
             try
@@ -3530,6 +3567,7 @@ namespace OsuFilterSync
             {
                 if (chkAutoHide == null) return;
                 if (!chkAutoHide.Checked) { RestoreGameHidden(); return; }
+                if (!Visible && !hiddenByGame) return; // 本来就藏在托盘里：打完图也不弹出来
                 bool playing = IsGamePlaying();
                 bool running = false;
                 try { running = Collector.IsOsuRunning(); } catch { }
@@ -4923,19 +4961,32 @@ namespace OsuFilterSync
                         return;
                     }
                 }
+                if (args[0] == "--watch") { AutoStart.Watch(); return; }
+                if (args[0] == "--install-autostart" || args[0] == "--uninstall-autostart")
+                {
+                    AutoStart.Set(args[0] == "--install-autostart");
+                    return;
+                }
                 if (args[0] == "--help" || args[0] == "-h")
                 {
                     Console.WriteLine("osu_filter_sync — 筛选方案 → osu! 收藏夹");
-                    Console.WriteLine("用法：双击运行图形界面；--verify <collection.db> 打印收藏夹列表。");
+                    Console.WriteLine("用法：双击运行图形界面；--launch 一起启动 tosu、osu! 和本软件；--tray 在托盘运行；--verify <collection.db> 打印收藏夹列表。");
                     return;
                 }
             }
 
+            bool tray = args != null && args.Length > 0 && args[0] == "--tray";
+            if (args != null && args.Length > 0 && args[0] == "--launch")
+            {
+                if (!Launcher.Run()) return;
+                tray = true;
+            }
             bool created;
-            using (Mutex mutex = new Mutex(true, "Local\\osu_filter_sync_single_instance", out created))
+            using (Mutex mutex = new Mutex(true, AutoStart.AppMutex, out created))
             {
                 if (!created)
                 {
+                    if (tray || MainForm.ShowRunning()) return;
                     try
                     {
                         Process cur = Process.GetCurrentProcess();
@@ -4969,7 +5020,7 @@ namespace OsuFilterSync
                 {
                     ErrLog.Write("unhandled exception: " + e.ExceptionObject);
                 };
-                try { Application.Run(new MainForm()); }
+                try { AutoStart.Refresh(); Application.Run(new MainForm(tray)); }
                 finally { GC.KeepAlive(mutex); }
             }
         }

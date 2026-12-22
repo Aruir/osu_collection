@@ -1,0 +1,8 @@
+Usecase: Ingame Overlay
+Name: osu_filter_sync 搜索面板
+Version: 2.3.1
+Author: 芙萝兰的右竖井管
+CompatibleWith: Tosu
+Resolution: 560x600
+authorLinks: https://github.com/Slaning
+Notes: 游戏内搜索 / 筛选 osu!mania 谱面，需要同时运行 osu_filter_sync.exe

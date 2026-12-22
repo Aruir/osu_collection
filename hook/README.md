@@ -4,7 +4,7 @@
 
 本目录源码：
 
-- `oscoll_hook/Hook.cs`、`oscoll_hook/osu_coll_hook.csproj`：Harmony 补丁 DLL（.NET Framework 4.5.2，x86）源码，包引用 `Lib.Harmony 2.3.1.1`。
+- `oscoll_hook/Hook.cs`、`oscoll_hook/Cursor.cs`、`oscoll_hook/osu_coll_hook.csproj`：Harmony 补丁 DLL（.NET Framework 4.5.2，x86）源码，包引用 `Lib.Harmony 2.3.1.1`。
 - `inject.cs`：x86 注入器（`ExecuteInDefaultAppDomain` 调用托管初始化入口）。
 
 运行需要与 `osu_filter_sync.exe` 同目录的 `hook\` 包含三个文件：`inject.exe`、`osu_coll_hook.dll`、`0Harmony.dll`（Release 包已附带；仓库不提交二进制）。
@@ -17,7 +17,8 @@
 2. **搜索词注入**：在选歌界面的搜索框里注入 `osu_filter_sync <用户搜索词>` 哨兵前缀，使原版列表刷新机制触发。
 3. **当前选中谱面**：hook `SongSelection` 选中事件，把当前选中谱面 MD5 写入 `selected.txt`（供软件显示 /「转化当前谱面」/「倍速当前谱面」）。
 4. **游玩状态**：读取 `OsuModes` 当前模式，把 `playing=1/0` 写入 `game_state.txt`（供「游玩时隐藏」）。
-5. 其它：`refreshMethod` 刷新拦截、`LoadFilter` 容错（文件正被写入时忽略，稍后重试）等。
+5. **游戏光标**：识别 osu! 自己的光标坐标，写入共享内存 `Local\osu_filter_sync_cursor`，供游戏内搜索面板对齐鼠标（开了 Raw Input 或改了灵敏度时，它和 Windows 光标不在同一位置）。不写死混淆名，按引用次数和移动规律识别，过程见 `hook_log.txt` 里 `cursor:` 开头的行。只读。
+6. 其它：`refreshMethod` 刷新拦截、`LoadFilter` 容错（文件正被写入时忽略，稍后重试）等。
 
 日志与状态文件（`hook_log.txt`、`game_state.txt`、`selected.txt`）位于 `osu_filter_sync.exe` 同目录（注入参数传入的 `game_filter.txt` 所在目录）。
 

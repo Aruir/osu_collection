@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8" />
+    <script>
+        // tosu 4.6 前后的版本打开插件时地址末尾没有斜杠，也不会自动跳转，相对路径会失效
+        if (!/(\/|\.html)$/.test(location.pathname)) location.replace(location.pathname + "/" + location.search);
+    </script>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>osu_filter_sync 搜索面板</title>
+    <link rel="stylesheet" href="./main.css" />
+</head>
+<body>
+    <button id="hint" type="button" hidden></button>
+    <main id="panel" hidden>
+        <header>
+            <div id="search">
+                <span class="icon" aria-hidden="true"></span>
+                <span id="searchText"></span>
+                <input id="searchInput" type="text" autocomplete="off" spellcheck="false" aria-label="搜索" placeholder="曲名、谱师，或 stars&gt;5 bpm&lt;200" hidden />
+                <button id="searchClear" type="button" aria-label="清空搜索">×</button>
+            </div>
+            <p id="count"><b id="hits">0</b><span id="total"></span></p>
+            <button id="close" type="button" aria-label="关闭面板">×</button>
+        </header>
+        <section id="filters">
+            <div class="row"><span>键数</span><div id="keys" class="chips"></div></div>
+            <div id="sliders"></div>
+            <div class="row top"><span>主键型</span><div id="types" class="chips scroll"></div></div>
+        </section>
+        <button id="action" type="button"></button>
+        <footer><p id="msg" role="status"></p><p id="cur"></p><button id="calibrate" type="button" hidden>光标没对准？点这里校准</button></footer>
+    </main>
+    <div id="target" hidden><i></i><p>把<b>游戏光标</b>移到十字中心，按<b>空格</b>（<span id="step">1</span>/2）<br />Esc 取消</p></div>
+    <svg id="pointer" viewBox="0 0 20 26" width="20" height="26" hidden aria-hidden="true"><path d="M2 2v18l5-4.4 3.2 7.6 3.4-1.5-3.2-7.4H17z" fill="#fff" stroke="#17152a" stroke-width="1.6" stroke-linejoin="round" /></svg>
+    <script src="./main.js"></script>
+</body>
+</html>
