@@ -3849,7 +3849,17 @@ namespace OsuFilterSync
                 if (!string.IsNullOrEmpty(o.Folder)) sb.AppendLine("段位文件夹：" + o.Folder);
                 sb.AppendLine("合并谱面：" + o.Merged + " 个");
                 if (o.Skipped > 0) sb.AppendLine("跳过：" + o.Skipped + " 个");
-                sb.AppendLine("总时长：" + string.Format(CultureInfo.InvariantCulture, "{0:0.###}", o.TotalMs / 1000.0) + " 秒（基准 BPM：" + string.Format(CultureInfo.InvariantCulture, "{0:0.##}", o.BaseBpm) + "）");
+                string bpmDesc;
+                if (o.Unified)
+                {
+                    string modeName = o.MultiBpmMode == "strict" ? "严格统一" : (o.MultiBpmMode == "proportional" ? "等比缩放" : "只改标注");
+                    bpmDesc = "统一 BPM：" + string.Format(CultureInfo.InvariantCulture, "{0:0.##}", o.BaseBpm) + "（" + modeName + "）";
+                }
+                else
+                {
+                    bpmDesc = "基准 BPM：" + string.Format(CultureInfo.InvariantCulture, "{0:0.##}", o.BaseBpm);
+                }
+                sb.AppendLine("总时长：" + string.Format(CultureInfo.InvariantCulture, "{0:0.###}", o.TotalMs / 1000.0) + " 秒（" + bpmDesc + "）");
                 if (o.FadeInSec > 0 || o.FadeOutSec > 0)
                 {
                     string fade = "";

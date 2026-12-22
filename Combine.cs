@@ -549,6 +549,9 @@ namespace OsuFilterSync
         public int FadeInPct = 0;
         public double FadeOutSec = 0;
         public int FadeOutPct = 0;
+        public bool UnifyBpm = true;
+        public double UnifiedBpm = 0;
+        public string MultiBpmMode = "strict";
         public List<BeatmapInfo> Maps = new List<BeatmapInfo>();
     }
 
@@ -564,6 +567,9 @@ namespace OsuFilterSync
         public int FadeInPct;
         public double FadeOutSec;
         public int FadeOutPct;
+        public bool Unified;
+        public double UnifiedBpm;
+        public string MultiBpmMode = "";
         public List<string> CreatedFiles = new List<string>();
         public List<string> Errors = new List<string>();
     }
@@ -667,6 +673,13 @@ namespace OsuFilterSync
             string derr;
             int dur = AudioTool.DurationMs(ff, audioPath, out derr);
             if (dur <= 0) { error = "读取音频时长失败" + (derr.Length > 0 ? "：" + derr : ""); return null; }
+            reds.Sort(delegate(string[] a, string[] b)
+            {
+                double ta, tb;
+                double.TryParse(a[0], NumberStyles.Float, CultureInfo.InvariantCulture, out ta);
+                double.TryParse(b[0], NumberStyles.Float, CultureInfo.InvariantCulture, out tb);
+                return ta.CompareTo(tb);
+            });
             if (reds.Count == 0)
                 reds.Add(new string[] { "0", "500", "4", "1", "0", "100", "1", "0" });
             Src s = new Src();
@@ -819,192 +832,543 @@ namespace OsuFilterSync
                     return o;
                 }
             }
+            bool unify = opt.UnifyBpm;
+            string mode = (opt.MultiBpmMode ?? "strict").Trim().ToLowerInvariant();
+            if (mode != "strict" && mode != "proportional" && mode != "relabel") mode = "strict";
+            double unified = opt.UnifiedBpm;
             double baseBpm = 0;
-            for (int i = 0; i < srcs.Count; i++)
+            if (unify)
             {
-                for (int j = 0; j < srcs[i].Reds.Count; j++)
+                if (unified <= 0)
                 {
-                    double bl;
-                    if (double.TryParse(srcs[i].Reds[j][1], NumberStyles.Float, CultureInfo.InvariantCulture, out bl) && bl > 0)
+                    for (int i = 0; i < srcs.Count; i++)
                     {
-                        double bpm = 60000.0 / bl;
-                        if (bpm > baseBpm) baseBpm = bpm;
+                        double fb = FirstBpmOfReds(srcs[i].Reds);
+                        if (fb > unified) unified = fb;
                     }
                 }
+                if (unified <= 0) unified = 120.0;
+                if (unified < 20) unified = 20;
+                if (unified > 600) unified = 600;
+                baseBpm = unified;
+                o.Unified = true;
+                o.UnifiedBpm = unified;
+                o.MultiBpmMode = mode;
             }
-            if (baseBpm <= 0) baseBpm = 120.0;
-            o.BaseBpm = baseBpm;
-
-            // 偏移：每段之间插入 restMs
-            List<long> offs = new List<long>();
-            long total = 0;
-            for (int i = 0; i < srcs.Count; i++)
+            else
             {
-                offs.Add(total);
-                total += srcs[i].DurationMs;
-                if (i < srcs.Count - 1) total += restMs;
-            }
-            o.TotalMs = total;
-
-            // TimingPoints：红线按偏移平移，红线后紧跟绿线（SV = baseBpm / 该段 BPM）
-            List<TLine> tls = new List<TLine>();
-            for (int i = 0; i < srcs.Count; i++)
-            {
-                for (int j = 0; j < srcs[i].Reds.Count; j++)
-                {
-                    string[] red = srcs[i].Reds[j];
-                    double tm, bl;
-                    if (!double.TryParse(red[0], NumberStyles.Float, CultureInfo.InvariantCulture, out tm)) continue;
-                    if (!double.TryParse(red[1], NumberStyles.Float, CultureInfo.InvariantCulture, out bl) || bl <= 0) continue;
-                    long nt = (long)Math.Round(offs[i] + tm, MidpointRounding.AwayFromZero);
-                    double bpm = 60000.0 / bl;
-                    double sv = baseBpm / bpm;
-                    double gbl = -100.0 / sv;
-                    string redText = nt.ToString(CultureInfo.InvariantCulture) + "," + AudioTool.Fmt(bl, "0.##########") + "," + red[2] + "," + red[3] + "," + red[4] + "," + red[5] + ",1," + red[7];
-                    string greenText = nt.ToString(CultureInfo.InvariantCulture) + "," + AudioTool.Fmt(gbl, "0.##########") + "," + red[2] + "," + red[3] + "," + red[4] + "," + red[5] + ",0," + red[7];
-                    TLine tr = new TLine(); tr.Time = nt; tr.Red = 1; tr.Text = redText; tls.Add(tr);
-                    TLine tg = new TLine(); tg.Time = nt; tg.Red = 0; tg.Text = greenText; tls.Add(tg);
-                }
-            }
-            tls.Sort(delegate(TLine a, TLine b)
-            {
-                int c = a.Time.CompareTo(b.Time);
-                if (c != 0) return c;
-                return b.Red.CompareTo(a.Red);
-            });
-
-            List<string> hits = new List<string>();
-            for (int i = 0; i < srcs.Count; i++)
-            {
-                for (int k = 0; k < srcs[i].Hits.Count; k++)
-                {
-                    string[] f = srcs[i].Hits[k].Split(',');
-                    if (f.Length < 5) continue;
-                    double tm;
-                    int type;
-                    if (!double.TryParse(f[2].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out tm)) continue;
-                    if (!int.TryParse(f[3].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out type)) continue;
-                    long nt = (long)Math.Round(offs[i] + tm, MidpointRounding.AwayFromZero);
-                    f[2] = nt.ToString(CultureInfo.InvariantCulture);
-                    if (((type & 128) != 0 || (type & 8) != 0) && f.Length >= 6)
-                    {
-                        string rest = f[5];
-                        int ci = rest.IndexOf(':');
-                        string endStr = ci >= 0 ? rest.Substring(0, ci) : rest;
-                        double endMs;
-                        if (double.TryParse(endStr.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out endMs))
-                        {
-                            long nend = (long)Math.Round(offs[i] + endMs, MidpointRounding.AwayFromZero);
-                            f[5] = nend.ToString(CultureInfo.InvariantCulture) + (ci >= 0 ? rest.Substring(ci) : "");
-                        }
-                    }
-                    hits.Add(string.Join(",", f));
-                }
-            }
-
-            string folder = CombineUtil.UniqueFolder(songsDir, title);
-            try { Directory.CreateDirectory(Scanner.LongPath(folder)); }
-            catch (Exception ex) { o.Errors.Add("创建文件夹失败：" + ex.Message); return o; }
-
-            // 拼接音频：依次 谱面音频 / 休息段 ...
-            try
-            {
-                StringBuilder inputs = new StringBuilder();
-                int idx = 0;
+                mode = "none";
                 for (int i = 0; i < srcs.Count; i++)
                 {
-                    inputs.Append(" -i ").Append(AudioTool.Quote(srcs[i].AudioPath));
-                    idx++;
-                    if (i < srcs.Count - 1)
+                    for (int j = 0; j < srcs[i].Reds.Count; j++)
                     {
-                        if (restPath.Length > 0) inputs.Append(" -i ").Append(AudioTool.Quote(restPath));
-                        else inputs.Append(" -f lavfi -t ").Append(AudioTool.Fmt(restMs / 1000.0, "0.###")).Append(" -i anullsrc=r=44100:cl=stereo");
-                        idx++;
+                        double bpm;
+                        if (TryRedBpm(srcs[i].Reds[j], out bpm) && bpm > baseBpm) baseBpm = bpm;
                     }
                 }
-                StringBuilder filt = new StringBuilder();
-                for (int k = 0; k < idx; k++)
-                {
-                    filt.Append("[").Append(k).Append(":a]aresample=44100,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[s").Append(k).Append("];");
-                }
-                for (int k = 0; k < idx; k++) filt.Append("[s").Append(k).Append("]");
-                filt.Append("concat=n=").Append(idx).Append(":v=0:a=1[outa]");
-
-                // 渐入 / 渐出：作用于合成后的整首音频（线性音量包络）
-                double totalSec = total / 1000.0;
-                if (totalSec <= 0) totalSec = 0.001;
-                double fadeInD = opt.FadeInSec;
-                if (fadeInD < 0) fadeInD = 0;
-                if (fadeInD > totalSec) fadeInD = totalSec;
-                if (fadeInD < 0.001) fadeInD = 0;
-                double fadeOutD = opt.FadeOutSec;
-                if (fadeOutD < 0) fadeOutD = 0;
-                if (fadeOutD > totalSec) fadeOutD = totalSec;
-                if (fadeInD + fadeOutD > totalSec) fadeOutD = Math.Max(0, totalSec - fadeInD);
-                if (fadeOutD < 0.001) fadeOutD = 0;
-                int fadeInP = opt.FadeInPct;
-                if (fadeInP < 0) fadeInP = 0; if (fadeInP > 100) fadeInP = 100;
-                int fadeOutP = opt.FadeOutPct;
-                if (fadeOutP < 0) fadeOutP = 0; if (fadeOutP > 100) fadeOutP = 100;
-                o.FadeInSec = fadeInD; o.FadeInPct = fadeInP;
-                o.FadeOutSec = fadeOutD; o.FadeOutPct = fadeOutP;
-                string mapName = "[outa]";
-                if (fadeInD > 0 || fadeOutD > 0)
-                {
-                    string sT = AudioTool.Fmt(totalSec, "0.######");
-                    string sIn = AudioTool.Fmt(fadeInD, "0.######");
-                    string sOut = AudioTool.Fmt(fadeOutD, "0.######");
-                    string inF = AudioTool.Fmt(fadeInP / 100.0, "0.######");
-                    string outF = AudioTool.Fmt(fadeOutP / 100.0, "0.######");
-                    string inExpr = "(" + inF + "+(1-" + inF + ")*t/" + sIn + ")";
-                    string outExpr = "(" + outF + "+(1-" + outF + ")*(" + sT + "-t)/" + sOut + ")";
-                    string expr;
-                    if (fadeInD > 0 && fadeOutD > 0)
-                        expr = "if(lt(t," + sIn + ")," + inExpr + ",if(gt(t," + AudioTool.Fmt(totalSec - fadeOutD, "0.######") + ")," + outExpr + ",1))";
-                    else if (fadeInD > 0)
-                        expr = "if(lt(t," + sIn + ")," + inExpr + ",1)";
-                    else
-                        expr = "if(gt(t," + AudioTool.Fmt(totalSec - fadeOutD, "0.000000") + ")," + outExpr + ",1)";
-                    filt.Append(";[outa]volume=volume='").Append(expr).Append("':eval=frame[outv]");
-                    mapName = "[outv]";
-                }
-                string audioDst = Path.Combine(folder, "audio.mp3");
-                string args = "-y -hide_banner -loglevel error" + inputs.ToString() +
-                              " -filter_complex " + AudioTool.Quote(filt.ToString()) +
-                              " -map " + AudioTool.Quote(mapName) +
-                              " -c:a libmp3lame -q:a 2 -ar 44100 -ac 2 " + AudioTool.Quote(audioDst);
-                if (!AudioTool.RunArgs(ff, args, 900000, out err))
-                {
-                    try { Directory.Delete(Scanner.LongPath(folder), true); } catch { }
-                    o.Errors.Add("ffmpeg 拼接音频失败：" + err);
-                    return o;
-                }
+                if (baseBpm <= 0) baseBpm = 120.0;
+                o.MultiBpmMode = "none";
             }
-            catch (Exception ex)
+            o.BaseBpm = baseBpm;
+
+            string tmpDir = null;
+            if (unify)
             {
-                try { Directory.Delete(Scanner.LongPath(folder), true); } catch { }
-                o.Errors.Add("拼接音频失败：" + ex.Message);
-                return o;
+                tmpDir = Path.Combine(Path.GetTempPath(), "osu_fsync_dan_" + Guid.NewGuid().ToString("N"));
+                try { Directory.CreateDirectory(tmpDir); }
+                catch (Exception ex) { o.Errors.Add("创建临时目录失败：" + ex.Message); return o; }
             }
-
-            string text = BuildOsu(opt, srcs, tls, hits, total);
-            string osuName = CombineUtil.SafeName(title, "dan") + " [" + CombineUtil.SafeName(version, "Dan") + "].osu";
-            string osuPath = Path.Combine(folder, osuName);
             try
             {
-                File.WriteAllBytes(Scanner.LongPath(osuPath), new UTF8Encoding(false).GetBytes(text));
-            }
-            catch (Exception ex)
-            {
-                try { Directory.Delete(Scanner.LongPath(folder), true); } catch { }
-                o.Errors.Add("写入 .osu 失败：" + ex.Message);
+                List<DanPlan> plans = new List<DanPlan>();
+                for (int i = 0; i < srcs.Count; i++)
+                {
+                    Src s = srcs[i];
+                    Report(worker, ref lastReport, i, srcs.Count, "正在处理谱面 " + (i + 1) + " / " + srcs.Count + "：" + (s.Map != null ? (s.Map.DisplayTitle ?? "") : ""));
+                    DanPlan p = new DanPlan();
+                    p.Src = s;
+                    p.FirstBpm = FirstBpmOfReds(s.Reds);
+                    p.UseUnified = unify;
+                    p.Unified = unify ? baseBpm : 0;
+                    if (!unify)
+                    {
+                        p.Rate0 = 1.0;
+                        p.AudioForConcat = s.AudioPath;
+                        p.AudioMs = s.DurationMs;
+                        p.SStart.Add(0); p.SRate.Add(1.0); p.SBase.Add(0);
+                        plans.Add(p);
+                        continue;
+                    }
+                    string wavPath = Path.Combine(tmpDir, "seg" + i.ToString(CultureInfo.InvariantCulture) + ".wav");
+                    bool processed = false;
+                    string procErr = "";
+                    if (mode == "strict")
+                    {
+                        List<double> starts = new List<double>();
+                        List<double> bpms = new List<double>();
+                        starts.Add(0); bpms.Add(p.FirstBpm);
+                        for (int j = 1; j < s.Reds.Count; j++)
+                        {
+                            double tm, bpm;
+                            if (!double.TryParse(s.Reds[j][0], NumberStyles.Float, CultureInfo.InvariantCulture, out tm)) continue;
+                            if (!TryRedBpm(s.Reds[j], out bpm)) continue;
+                            if (tm <= 0 || tm >= s.DurationMs) continue;
+                            if (Math.Abs(bpm - bpms[bpms.Count - 1]) < 1e-9) continue;
+                            starts.Add(tm); bpms.Add(bpm);
+                        }
+                        List<double> rates = new List<double>();
+                        double cum = 0;
+                        for (int k = 0; k < starts.Count; k++)
+                        {
+                            double end = (k + 1 < starts.Count ? starts[k + 1] : s.DurationMs);
+                            double rate = baseBpm / bpms[k];
+                            if (rate < 0.05) rate = 0.05;
+                            if (rate > 20.0) rate = 20.0;
+                            rates.Add(rate);
+                            p.SStart.Add(starts[k]); p.SRate.Add(rate); p.SBase.Add(cum);
+                            cum += (end - starts[k]) / rate;
+                        }
+                        if (starts.Count == 1 && Math.Abs(rates[0] - 1.0) < 1e-6)
+                        {
+                            processed = true;
+                            p.Rate0 = 1.0;
+                            p.RelabelBpm = true;
+                            p.AudioForConcat = s.AudioPath;
+                            p.AudioMs = s.DurationMs;
+                        }
+                        else
+                        {
+                            string rerr;
+                            if (RenderSegmentWav(ff, s.AudioPath, starts, rates, s.DurationMs, wavPath, out rerr))
+                            {
+                                int ms = AudioTool.DurationMs(ff, wavPath, out rerr);
+                                if (ms > 0)
+                                {
+                                    processed = true;
+                                    p.AudioForConcat = wavPath;
+                                    p.AudioMs = ms;
+                                    p.RelabelBpm = true;
+                                }
+                                else procErr = "分段音频时长读取失败：" + rerr;
+                            }
+                            else procErr = rerr;
+                        }
+                    }
+                    if (!processed && mode != "strict")
+                    {
+                        double rate = baseBpm / p.FirstBpm;
+                        if (rate < 0.05) rate = 0.05;
+                        if (rate > 20.0) rate = 20.0;
+                        p.Rate0 = rate;
+                        p.RelabelBpm = (mode == "relabel");
+                        p.SStart.Add(0); p.SRate.Add(rate); p.SBase.Add(0);
+                        if (Math.Abs(rate - 1.0) < 1e-6)
+                        {
+                            processed = true;
+                            p.AudioForConcat = s.AudioPath;
+                            p.AudioMs = s.DurationMs;
+                        }
+                        else
+                        {
+                            string rerr;
+                            if (RenderSegmentWav(ff, s.AudioPath, new List<double> { 0 }, new List<double> { rate }, s.DurationMs, wavPath, out rerr))
+                            {
+                                int ms = AudioTool.DurationMs(ff, wavPath, out rerr);
+                                if (ms > 0)
+                                {
+                                    processed = true;
+                                    p.AudioForConcat = wavPath;
+                                    p.AudioMs = ms;
+                                }
+                                else procErr = "变速音频时长读取失败：" + rerr;
+                            }
+                            else procErr = rerr;
+                        }
+                    }
+                    if (!processed && mode == "strict")
+                    {
+                        if (o.Errors.Count < 20)
+                            o.Errors.Add("提示：" + (s.Map != null ? (s.Map.DisplayTitle ?? "?") : "?") + " 分段变速失败，已回退为第一段 BPM 等比缩放" + (procErr.Length > 0 ? "：" + procErr : ""));
+                        double rate = baseBpm / p.FirstBpm;
+                        if (rate < 0.05) rate = 0.05;
+                        if (rate > 20.0) rate = 20.0;
+                        p.SStart.Clear(); p.SRate.Clear(); p.SBase.Clear();
+                        p.SStart.Add(0); p.SRate.Add(rate); p.SBase.Add(0);
+                        p.Rate0 = rate;
+                        p.RelabelBpm = false;
+                        string rerr;
+                        if (Math.Abs(rate - 1.0) < 1e-6)
+                        {
+                            processed = true;
+                            p.AudioForConcat = s.AudioPath;
+                            p.AudioMs = s.DurationMs;
+                        }
+                        else if (RenderSegmentWav(ff, s.AudioPath, new List<double> { 0 }, new List<double> { rate }, s.DurationMs, wavPath, out rerr))
+                        {
+                            int ms = AudioTool.DurationMs(ff, wavPath, out rerr);
+                            if (ms > 0)
+                            {
+                                processed = true;
+                                p.AudioForConcat = wavPath;
+                                p.AudioMs = ms;
+                            }
+                            else procErr = "变速音频时长读取失败：" + rerr;
+                        }
+                        else procErr = rerr;
+                    }
+                    if (!processed)
+                    {
+                        o.Skipped++;
+                        if (o.Errors.Count < 20)
+                            o.Errors.Add((s.Map != null ? (s.Map.DisplayTitle ?? "?") : "?") + " : 谱面音频变速失败" + (procErr.Length > 0 ? "：" + procErr : ""));
+                        continue;
+                    }
+                    plans.Add(p);
+                }
+                if (plans.Count < 2)
+                {
+                    o.Errors.Add("至少需要 2 个可合并的谱面（有效 [" + plans.Count + "] 个）。");
+                    return o;
+                }
+
+                // 偏移：按变速后实际音频时长计算（每段之间插入 restMs）
+                List<long> offs = new List<long>();
+                long total = 0;
+                for (int i = 0; i < plans.Count; i++)
+                {
+                    offs.Add(total);
+                    total += plans[i].AudioMs;
+                    if (i < plans.Count - 1) total += restMs;
+                }
+                o.TotalMs = total;
+
+                // TimingPoints：红线按偏移 + 变速映射平移；自动补绿线（SV 保证流速一致）
+                List<TLine> tls = new List<TLine>();
+                for (int i = 0; i < plans.Count; i++)
+                {
+                    DanPlan p = plans[i];
+                    Src s = p.Src;
+                    for (int j = 0; j < s.Reds.Count; j++)
+                    {
+                        string[] red = s.Reds[j];
+                        double tm, bl;
+                        if (!double.TryParse(red[0], NumberStyles.Float, CultureInfo.InvariantCulture, out tm)) continue;
+                        if (!double.TryParse(red[1], NumberStyles.Float, CultureInfo.InvariantCulture, out bl) || bl <= 0) continue;
+                        double origBpm = 60000.0 / bl;
+                        double newBpm;
+                        if (!p.UseUnified) newBpm = origBpm;
+                        else if (p.RelabelBpm) newBpm = p.Unified;
+                        else newBpm = origBpm * p.Rate0;
+                        if (newBpm <= 0) newBpm = 120;
+                        double sv;
+                        if (p.UseUnified) sv = p.Unified / newBpm; else sv = baseBpm / newBpm;
+                        if (sv <= 0) sv = 1;
+                        double newBl = p.UseUnified ? 60000.0 / newBpm : bl;
+                        if (newBl <= 0) newBl = 60000.0 / newBpm;
+                        double gbl = -100.0 / sv;
+                        long nt = (long)Math.Round(offs[i] + p.ScaleTime(tm), MidpointRounding.AwayFromZero);
+                        string redText = nt.ToString(CultureInfo.InvariantCulture) + "," + AudioTool.Fmt(newBl, "0.##########") + "," + red[2] + "," + red[3] + "," + red[4] + "," + red[5] + ",1," + red[7];
+                        string greenText = nt.ToString(CultureInfo.InvariantCulture) + "," + AudioTool.Fmt(gbl, "0.##########") + "," + red[2] + "," + red[3] + "," + red[4] + "," + red[5] + ",0," + red[7];
+                        TLine tr = new TLine(); tr.Time = nt; tr.Red = 1; tr.Text = redText; tls.Add(tr);
+                        TLine tg = new TLine(); tg.Time = nt; tg.Red = 0; tg.Text = greenText; tls.Add(tg);
+                    }
+                }
+                tls.Sort(delegate(TLine a, TLine b)
+                {
+                    int c = a.Time.CompareTo(b.Time);
+                    if (c != 0) return c;
+                    return b.Red.CompareTo(a.Red);
+                });
+
+                List<string> hits = new List<string>();
+                for (int i = 0; i < plans.Count; i++)
+                {
+                    DanPlan p = plans[i];
+                    Src s = p.Src;
+                    for (int k = 0; k < s.Hits.Count; k++)
+                    {
+                        string[] f = s.Hits[k].Split(',');
+                        if (f.Length < 5) continue;
+                        double tm;
+                        int type;
+                        if (!double.TryParse(f[2].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out tm)) continue;
+                        if (!int.TryParse(f[3].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out type)) continue;
+                        long nt = (long)Math.Round(offs[i] + p.ScaleTime(tm), MidpointRounding.AwayFromZero);
+                        f[2] = nt.ToString(CultureInfo.InvariantCulture);
+                        if (((type & 128) != 0 || (type & 8) != 0) && f.Length >= 6)
+                        {
+                            string rest = f[5];
+                            int ci = rest.IndexOf(':');
+                            string endStr = ci >= 0 ? rest.Substring(0, ci) : rest;
+                            double endMs;
+                            if (double.TryParse(endStr.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out endMs))
+                            {
+                                long nend = (long)Math.Round(offs[i] + p.ScaleTime(endMs), MidpointRounding.AwayFromZero);
+                                f[5] = nend.ToString(CultureInfo.InvariantCulture) + (ci >= 0 ? rest.Substring(ci) : "");
+                            }
+                        }
+                        hits.Add(string.Join(",", f));
+                    }
+                }
+
+                string folder = CombineUtil.UniqueFolder(songsDir, title);
+                try { Directory.CreateDirectory(Scanner.LongPath(folder)); }
+                catch (Exception ex) { o.Errors.Add("创建文件夹失败：" + ex.Message); return o; }
+
+                // 拼接音频：处理后的各谱面音频 + 休息段，整首加渐入 / 渐出
+                try
+                {
+                    StringBuilder inputs = new StringBuilder();
+                    int idx = 0;
+                    for (int i = 0; i < plans.Count; i++)
+                    {
+                        inputs.Append(" -i ").Append(AudioTool.Quote(plans[i].AudioForConcat));
+                        idx++;
+                        if (i < plans.Count - 1)
+                        {
+                            if (restPath.Length > 0) inputs.Append(" -i ").Append(AudioTool.Quote(restPath));
+                            else inputs.Append(" -f lavfi -t ").Append(AudioTool.Fmt(restMs / 1000.0, "0.###")).Append(" -i anullsrc=r=44100:cl=stereo");
+                            idx++;
+                        }
+                    }
+                    StringBuilder filt = new StringBuilder();
+                    for (int k = 0; k < idx; k++)
+                    {
+                        filt.Append("[").Append(k).Append(":a]aresample=44100,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[s").Append(k).Append("];");
+                    }
+                    for (int k = 0; k < idx; k++) filt.Append("[s").Append(k).Append("]");
+                    filt.Append("concat=n=").Append(idx).Append(":v=0:a=1[outa]");
+
+                    double totalSec = total / 1000.0;
+                    if (totalSec <= 0) totalSec = 0.001;
+                    double fadeInD = opt.FadeInSec;
+                    if (fadeInD < 0) fadeInD = 0;
+                    if (fadeInD > totalSec) fadeInD = totalSec;
+                    if (fadeInD < 0.001) fadeInD = 0;
+                    double fadeOutD = opt.FadeOutSec;
+                    if (fadeOutD < 0) fadeOutD = 0;
+                    if (fadeOutD > totalSec) fadeOutD = totalSec;
+                    if (fadeInD + fadeOutD > totalSec) fadeOutD = Math.Max(0, totalSec - fadeInD);
+                    if (fadeOutD < 0.001) fadeOutD = 0;
+                    int fadeInP = opt.FadeInPct;
+                    if (fadeInP < 0) fadeInP = 0; if (fadeInP > 100) fadeInP = 100;
+                    int fadeOutP = opt.FadeOutPct;
+                    if (fadeOutP < 0) fadeOutP = 0; if (fadeOutP > 100) fadeOutP = 100;
+                    o.FadeInSec = fadeInD; o.FadeInPct = fadeInP;
+                    o.FadeOutSec = fadeOutD; o.FadeOutPct = fadeOutP;
+                    string mapName = "[outa]";
+                    if (fadeInD > 0 || fadeOutD > 0)
+                    {
+                        string sT = AudioTool.Fmt(totalSec, "0.######");
+                        string sIn = AudioTool.Fmt(fadeInD, "0.######");
+                        string sOut = AudioTool.Fmt(fadeOutD, "0.######");
+                        string inF = AudioTool.Fmt(fadeInP / 100.0, "0.######");
+                        string outF = AudioTool.Fmt(fadeOutP / 100.0, "0.######");
+                        string inExpr = "(" + inF + "+(1-" + inF + ")*t/" + sIn + ")";
+                        string outExpr = "(" + outF + "+(1-" + outF + ")*(" + sT + "-t)/" + sOut + ")";
+                        string expr;
+                        if (fadeInD > 0 && fadeOutD > 0)
+                            expr = "if(lt(t," + sIn + ")," + inExpr + ",if(gt(t," + AudioTool.Fmt(totalSec - fadeOutD, "0.######") + ")," + outExpr + ",1))";
+                        else if (fadeInD > 0)
+                            expr = "if(lt(t," + sIn + ")," + inExpr + ",1)";
+                        else
+                            expr = "if(gt(t," + AudioTool.Fmt(totalSec - fadeOutD, "0.000000") + ")," + outExpr + ",1)";
+                        filt.Append(";[outa]volume=volume='").Append(expr).Append("':eval=frame[outv]");
+                        mapName = "[outv]";
+                    }
+                    string audioDst = Path.Combine(folder, "audio.mp3");
+                    string args = "-y -hide_banner -loglevel error" + inputs.ToString() +
+                                  " -filter_complex " + AudioTool.Quote(filt.ToString()) +
+                                  " -map " + AudioTool.Quote(mapName) +
+                                  " -c:a libmp3lame -q:a 2 -ar 44100 -ac 2 " + AudioTool.Quote(audioDst);
+                    if (!AudioTool.RunArgs(ff, args, 900000, out err))
+                    {
+                        try { Directory.Delete(Scanner.LongPath(folder), true); } catch { }
+                        o.Errors.Add("ffmpeg 拼接音频失败：" + err);
+                        return o;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    try { Directory.Delete(Scanner.LongPath(folder), true); } catch { }
+                    o.Errors.Add("拼接音频失败：" + ex.Message);
+                    return o;
+                }
+
+                List<Src> srcsForOsu = new List<Src>();
+                srcsForOsu.Add(plans[0].Src);
+                string text = BuildOsu(opt, srcsForOsu, tls, hits, total);
+                string osuName = CombineUtil.SafeName(title, "dan") + " [" + CombineUtil.SafeName(version, "Dan") + "].osu";
+                string osuPath = Path.Combine(folder, osuName);
+                try
+                {
+                    File.WriteAllBytes(Scanner.LongPath(osuPath), new UTF8Encoding(false).GetBytes(text));
+                }
+                catch (Exception ex)
+                {
+                    try { Directory.Delete(Scanner.LongPath(folder), true); } catch { }
+                    o.Errors.Add("写入 .osu 失败：" + ex.Message);
+                    return o;
+                }
+                o.Folder = folder;
+                o.CreatedFile = osuPath;
+                o.CreatedFiles.Add(osuPath);
+                o.Merged = plans.Count;
                 return o;
             }
-            o.Folder = folder;
-            o.CreatedFile = osuPath;
-            o.CreatedFiles.Add(osuPath);
-            o.Merged = srcs.Count;
-            return o;
+            finally
+            {
+                if (tmpDir != null)
+                {
+                    try { Directory.Delete(Scanner.LongPath(tmpDir), true); } catch { }
+                }
+            }
+        }
+
+        private static bool TryRedBpm(string[] red, out double bpm)
+        {
+            bpm = 0;
+            double bl;
+            if (red == null || red.Length < 2) return false;
+            if (!double.TryParse(red[1], NumberStyles.Float, CultureInfo.InvariantCulture, out bl) || bl <= 0) return false;
+            bpm = 60000.0 / bl;
+            return true;
+        }
+
+        private static double FirstBpmOfReds(List<string[]> reds)
+        {
+            if (reds != null)
+            {
+                for (int i = 0; i < reds.Count; i++)
+                {
+                    double bpm;
+                    if (TryRedBpm(reds[i], out bpm)) return bpm;
+                }
+            }
+            return 120.0;
+        }
+
+        public static double FirstBpmOf(BeatmapInfo bi)
+        {
+            try
+            {
+                if (bi == null || string.IsNullOrEmpty(bi.FullPath) || !File.Exists(Scanner.LongPath(bi.FullPath))) return 0;
+                bool bom;
+                string[] lines = CombineUtil.ReadLines(bi.FullPath, out bom);
+                string sec = "";
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string t = lines[i].Trim();
+                    if (t.Length >= 2 && t[0] == '[' && t[t.Length - 1] == ']')
+                    {
+                        sec = t.Substring(1, t.Length - 2);
+                        continue;
+                    }
+                    if (sec != "TimingPoints" || t.Length == 0 || t[0] == '/') continue;
+                    string[] f = t.Split(',');
+                    if (f.Length < 2) continue;
+                    double bl;
+                    int unin = 1;
+                    if (!double.TryParse(f[1].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out bl) || bl <= 0) continue;
+                    if (f.Length >= 7) int.TryParse(f[6].Trim(), out unin);
+                    if (unin != 0) return 60000.0 / bl;
+                }
+            }
+            catch { }
+            return 0;
+        }
+
+        public static double MaxFirstBpm(List<BeatmapInfo> maps)
+        {
+            double mx = 0;
+            if (maps != null)
+            {
+                for (int i = 0; i < maps.Count; i++)
+                {
+                    double b = FirstBpmOf(maps[i]);
+                    if (b > mx) mx = b;
+                }
+            }
+            return mx;
+        }
+
+        private static string AtempoChain(double rate)
+        {
+            if (rate <= 0 || double.IsNaN(rate) || double.IsInfinity(rate)) rate = 1.0;
+            StringBuilder sb = new StringBuilder();
+            double r = rate;
+            int guard = 0;
+            while (r > 2.0 && guard++ < 10) { if (sb.Length > 0) sb.Append(','); sb.Append("atempo=2.0"); r /= 2.0; }
+            while (r < 0.5 && guard++ < 10) { if (sb.Length > 0) sb.Append(','); sb.Append("atempo=0.5"); r /= 0.5; }
+            if (Math.Abs(r - 1.0) > 1e-6)
+            {
+                if (sb.Length > 0) sb.Append(',');
+                sb.Append("atempo=").Append(AudioTool.Fmt(r, "0.######"));
+            }
+            return sb.Length == 0 ? "anull" : sb.ToString();
+        }
+
+        private static bool RenderSegmentWav(string ff, string input, List<double> starts, List<double> rates, double durMs, string outWav, out string error)
+        {
+            error = "";
+            try
+            {
+                int n = starts.Count;
+                StringBuilder f = new StringBuilder();
+                if (n <= 1)
+                {
+                    double r0 = rates.Count > 0 ? rates[0] : 1.0;
+                    f.Append("[0:a]aresample=44100,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,").Append(AtempoChain(r0)).Append("[out]");
+                }
+                else
+                {
+                    f.Append("[0:a]aresample=44100,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,asplit=").Append(n);
+                    for (int k = 0; k < n; k++) f.Append("[s").Append(k).Append("]");
+                    f.Append(";");
+                    for (int k = 0; k < n; k++)
+                    {
+                        double s0 = starts[k] / 1000.0;
+                        double s1 = (k + 1 < n ? starts[k + 1] : durMs) / 1000.0;
+                        if (s1 < s0) s1 = s0;
+                        f.Append("[s").Append(k).Append("]atrim=start=").Append(AudioTool.Fmt(s0, "0.######"))
+                         .Append(":end=").Append(AudioTool.Fmt(s1, "0.######"))
+                         .Append(",asetpts=PTS-STARTPTS,").Append(AtempoChain(k < rates.Count ? rates[k] : 1.0)).Append("[a").Append(k).Append("];");
+                    }
+                    for (int k = 0; k < n; k++) f.Append("[a").Append(k).Append("]");
+                    f.Append("concat=n=").Append(n).Append(":v=0:a=1[out]");
+                }
+                string args = "-y -hide_banner -loglevel error -i " + AudioTool.Quote(input) +
+                              " -filter_complex " + AudioTool.Quote(f.ToString()) +
+                              " -map [out] -ar 44100 -ac 2 -c:a pcm_s16le " + AudioTool.Quote(outWav);
+                return AudioTool.RunArgs(ff, args, 900000, out error);
+            }
+            catch (Exception ex) { error = ex.Message; return false; }
+        }
+
+        private sealed class DanPlan
+        {
+            public Src Src;
+            public string AudioForConcat = "";
+            public int AudioMs;
+            public bool UseUnified;
+            public bool RelabelBpm;
+            public double FirstBpm;
+            public double Rate0 = 1.0;
+            public double Unified;
+            public List<double> SStart = new List<double>();
+            public List<double> SRate = new List<double>();
+            public List<double> SBase = new List<double>();
+
+            public double ScaleTime(double t)
+            {
+                if (SStart.Count == 0) return t;
+                int k = 0;
+                for (int i = 1; i < SStart.Count; i++)
+                {
+                    if (t >= SStart[i]) k = i; else break;
+                }
+                return SBase[k] + (t - SStart[k]) / SRate[k];
+            }
         }
 
         private static void Report(BackgroundWorker worker, ref long lastReport, int i, int n, string msg)
@@ -1247,6 +1611,9 @@ namespace OsuFilterSync
         private NumericUpDown nudRestSec;
         private CheckBox chkFadeIn, chkFadeOut;
         private NumericUpDown nudFadeInSec, nudFadeInPct, nudFadeOutSec, nudFadeOutPct;
+        private CheckBox chkUnifyBpm;
+        private NumericUpDown nudUnifiedBpm;
+        private ComboBox cboMultiBpm;
         private Button btnRestBrowse, btnRestClear, btnUp, btnDown;
         private ListView lvOrder;
         private readonly List<BeatmapInfo> maps;
@@ -1272,7 +1639,7 @@ namespace OsuFilterSync
             Text = "合成段位";
             Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
             AutoScaleMode = AutoScaleMode.None;
-            ClientSize = new Size(720, 660);
+            ClientSize = new Size(720, 716);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
@@ -1389,24 +1756,87 @@ namespace OsuFilterSync
             lblRestHint.Location = new Point(18, 144);
             Controls.Add(lblRestHint);
 
+            double defBpm = DanBuilder.MaxFirstBpm(maps);
+            if (defBpm <= 0) defBpm = 120;
+            if (defBpm > 600) defBpm = 600;
+
+            chkUnifyBpm = new CheckBox();
+            chkUnifyBpm.Name = "chkUnifyBpm";
+            chkUnifyBpm.Text = "统一 BPM 并变速各谱面";
+            chkUnifyBpm.AutoSize = true;
+            chkUnifyBpm.Checked = true;
+            chkUnifyBpm.Location = new Point(18, 170);
+            Controls.Add(chkUnifyBpm);
+
+            Label lblUnified = new Label();
+            lblUnified.Text = "统一 BPM：";
+            lblUnified.AutoSize = true;
+            lblUnified.Location = new Point(246, 174);
+            Controls.Add(lblUnified);
+
+            nudUnifiedBpm = new NumericUpDown();
+            nudUnifiedBpm.Name = "nudUnifiedBpm";
+            nudUnifiedBpm.DecimalPlaces = 2;
+            nudUnifiedBpm.Minimum = 30;
+            nudUnifiedBpm.Maximum = 600;
+            nudUnifiedBpm.Increment = 1;
+            nudUnifiedBpm.Value = (decimal)Math.Round(defBpm, 2);
+            nudUnifiedBpm.Location = new Point(318, 170);
+            nudUnifiedBpm.Size = new Size(74, 23);
+            Controls.Add(nudUnifiedBpm);
+
+            Label lblUnifiedHint = new Label();
+            lblUnifiedHint.Text = "默认=所选谱面第一段最高 BPM（可改）";
+            lblUnifiedHint.AutoSize = true;
+            lblUnifiedHint.ForeColor = Color.FromArgb(120, 126, 140);
+            lblUnifiedHint.Location = new Point(402, 174);
+            Controls.Add(lblUnifiedHint);
+
+            Label lblMulti = new Label();
+            lblMulti.Text = "多段 BPM 处理：";
+            lblMulti.AutoSize = true;
+            lblMulti.Location = new Point(18, 202);
+            Controls.Add(lblMulti);
+
+            cboMultiBpm = new ComboBox();
+            cboMultiBpm.Name = "cboMultiBpm";
+            cboMultiBpm.DropDownStyle = ComboBoxStyle.DropDownList;
+            cboMultiBpm.Items.Add("严格统一（每段分别变速）");
+            cboMultiBpm.Items.Add("等比缩放（按第一段 BPM）");
+            cboMultiBpm.Items.Add("只改标注（后续段写统一 BPM）");
+            cboMultiBpm.SelectedIndex = 0;
+            cboMultiBpm.Location = new Point(126, 198);
+            cboMultiBpm.Size = new Size(250, 23);
+            Controls.Add(cboMultiBpm);
+
+            Label lblMultiHint = new Label();
+            lblMultiHint.Text = "严格统一=各段音频分别拉伸/缩短，音乐与物件同步";
+            lblMultiHint.AutoSize = true;
+            lblMultiHint.ForeColor = Color.FromArgb(120, 126, 140);
+            lblMultiHint.Location = new Point(386, 202);
+            Controls.Add(lblMultiHint);
+
+            chkUnifyBpm.CheckedChanged += delegate { SyncUnifyEnabled(); };
+            SyncUnifyEnabled();
+
             Label lblFade = new Label();
             lblFade.Text = "渐入 / 渐出（作用于合成后的整首音频；音量 % 0=静音，100=不衰减）：";
             lblFade.AutoSize = true;
             lblFade.ForeColor = Color.FromArgb(120, 126, 140);
-            lblFade.Location = new Point(18, 170);
+            lblFade.Location = new Point(18, 232);
             Controls.Add(lblFade);
 
             chkFadeIn = new CheckBox();
             chkFadeIn.Name = "chkFadeIn";
             chkFadeIn.Text = "渐入";
             chkFadeIn.AutoSize = true;
-            chkFadeIn.Location = new Point(18, 195);
+            chkFadeIn.Location = new Point(18, 257);
             Controls.Add(chkFadeIn);
 
             Label lblFiDur = new Label();
             lblFiDur.Text = "时长(秒)";
             lblFiDur.AutoSize = true;
-            lblFiDur.Location = new Point(80, 199);
+            lblFiDur.Location = new Point(80, 261);
             Controls.Add(lblFiDur);
 
             nudFadeInSec = new NumericUpDown();
@@ -1416,14 +1846,14 @@ namespace OsuFilterSync
             nudFadeInSec.Maximum = 600;
             nudFadeInSec.Increment = 0.5M;
             nudFadeInSec.Value = 2.0M;
-            nudFadeInSec.Location = new Point(140, 194);
+            nudFadeInSec.Location = new Point(140, 256);
             nudFadeInSec.Size = new Size(60, 23);
             Controls.Add(nudFadeInSec);
 
             Label lblFiPct = new Label();
             lblFiPct.Text = "起始音量(%)";
             lblFiPct.AutoSize = true;
-            lblFiPct.Location = new Point(208, 199);
+            lblFiPct.Location = new Point(208, 261);
             Controls.Add(lblFiPct);
 
             nudFadeInPct = new NumericUpDown();
@@ -1433,7 +1863,7 @@ namespace OsuFilterSync
             nudFadeInPct.Maximum = 100;
             nudFadeInPct.Increment = 5;
             nudFadeInPct.Value = 0;
-            nudFadeInPct.Location = new Point(290, 194);
+            nudFadeInPct.Location = new Point(290, 256);
             nudFadeInPct.Size = new Size(56, 23);
             Controls.Add(nudFadeInPct);
 
@@ -1441,20 +1871,20 @@ namespace OsuFilterSync
             lblFiHint.Text = "0=从静音渐入，100=无渐入";
             lblFiHint.AutoSize = true;
             lblFiHint.ForeColor = Color.FromArgb(120, 126, 140);
-            lblFiHint.Location = new Point(356, 199);
+            lblFiHint.Location = new Point(356, 261);
             Controls.Add(lblFiHint);
 
             chkFadeOut = new CheckBox();
             chkFadeOut.Name = "chkFadeOut";
             chkFadeOut.Text = "渐出";
             chkFadeOut.AutoSize = true;
-            chkFadeOut.Location = new Point(18, 229);
+            chkFadeOut.Location = new Point(18, 291);
             Controls.Add(chkFadeOut);
 
             Label lblFoDur = new Label();
             lblFoDur.Text = "时长(秒)";
             lblFoDur.AutoSize = true;
-            lblFoDur.Location = new Point(80, 233);
+            lblFoDur.Location = new Point(80, 295);
             Controls.Add(lblFoDur);
 
             nudFadeOutSec = new NumericUpDown();
@@ -1464,14 +1894,14 @@ namespace OsuFilterSync
             nudFadeOutSec.Maximum = 600;
             nudFadeOutSec.Increment = 0.5M;
             nudFadeOutSec.Value = 2.0M;
-            nudFadeOutSec.Location = new Point(140, 228);
+            nudFadeOutSec.Location = new Point(140, 290);
             nudFadeOutSec.Size = new Size(60, 23);
             Controls.Add(nudFadeOutSec);
 
             Label lblFoPct = new Label();
             lblFoPct.Text = "结束音量(%)";
             lblFoPct.AutoSize = true;
-            lblFoPct.Location = new Point(208, 233);
+            lblFoPct.Location = new Point(208, 295);
             Controls.Add(lblFoPct);
 
             nudFadeOutPct = new NumericUpDown();
@@ -1481,7 +1911,7 @@ namespace OsuFilterSync
             nudFadeOutPct.Maximum = 100;
             nudFadeOutPct.Increment = 5;
             nudFadeOutPct.Value = 0;
-            nudFadeOutPct.Location = new Point(290, 228);
+            nudFadeOutPct.Location = new Point(290, 290);
             nudFadeOutPct.Size = new Size(56, 23);
             Controls.Add(nudFadeOutPct);
 
@@ -1489,7 +1919,7 @@ namespace OsuFilterSync
             lblFoHint.Text = "0=渐出到静音，100=无渐出";
             lblFoHint.AutoSize = true;
             lblFoHint.ForeColor = Color.FromArgb(120, 126, 140);
-            lblFoHint.Location = new Point(356, 233);
+            lblFoHint.Location = new Point(356, 295);
             Controls.Add(lblFoHint);
 
             chkFadeIn.CheckedChanged += delegate { SyncFadeEnabled(); };
@@ -1499,13 +1929,13 @@ namespace OsuFilterSync
             Label lblOrder = new Label();
             lblOrder.Text = "顺序与所选谱面（2 个以上；用上移/下移调整拼接顺序）：";
             lblOrder.AutoSize = true;
-            lblOrder.Location = new Point(18, 262);
+            lblOrder.Location = new Point(18, 326);
             Controls.Add(lblOrder);
 
             lvOrder = new ListView();
             lvOrder.Name = "lvOrder";
-            lvOrder.Location = new Point(18, 286);
-            lvOrder.Size = new Size(684, 224);
+            lvOrder.Location = new Point(18, 350);
+            lvOrder.Size = new Size(684, 216);
             lvOrder.View = View.Details;
             lvOrder.FullRowSelect = true;
             lvOrder.HideSelection = false;
@@ -1518,7 +1948,7 @@ namespace OsuFilterSync
             btnUp = new Button();
             btnUp.Name = "btnOrderUp";
             btnUp.Text = "上移";
-            btnUp.Location = new Point(18, 516);
+            btnUp.Location = new Point(18, 572);
             btnUp.Size = new Size(70, 26);
             btnUp.Click += btnUp_Click;
             Controls.Add(btnUp);
@@ -1526,7 +1956,7 @@ namespace OsuFilterSync
             btnDown = new Button();
             btnDown.Name = "btnOrderDown";
             btnDown.Text = "下移";
-            btnDown.Location = new Point(94, 516);
+            btnDown.Location = new Point(94, 572);
             btnDown.Size = new Size(70, 26);
             btnDown.Click += btnDown_Click;
             Controls.Add(btnDown);
@@ -1535,28 +1965,28 @@ namespace OsuFilterSync
             lblOrderHint.Text = "第一行先播放，休息段插在相邻两首之间。";
             lblOrderHint.AutoSize = true;
             lblOrderHint.ForeColor = Color.FromArgb(120, 126, 140);
-            lblOrderHint.Location = new Point(176, 521);
+            lblOrderHint.Location = new Point(176, 577);
             Controls.Add(lblOrderHint);
 
             Label lblInfo = new Label();
-            lblInfo.Text = "合成 timing：每条红线下自动补一条绿线（SV = 最高 BPM ÷ 该段 BPM，如 x1.0、x1.3…），保证全程统一流速；各谱面 timing/物件按音频时长平移。\r\nBeatmapID=0、BeatmapSetID=-1，可直接上传；合成音频由各谱面音频 + 休息段依次拼接（ffmpeg）。";
+            lblInfo.Text = "合成：各谱面按第一段 BPM 变速到「统一 BPM」后再拼接（严格统一=后续 BPM 段也分别拉伸/缩短到统一 BPM）；timing/物件按变速后的实际时间与音频时长对齐平移；每条红线下自动补绿线保证流速一致。\r\nBeatmapID=0、BeatmapSetID=-1，可直接上传；合成音频由处理后的各谱面音频 + 休息段依次拼接（ffmpeg）。";
             lblInfo.AutoSize = false;
-            lblInfo.Location = new Point(18, 550);
-            lblInfo.Size = new Size(684, 40);
+            lblInfo.Location = new Point(18, 606);
+            lblInfo.Size = new Size(684, 42);
             lblInfo.ForeColor = Color.FromArgb(100, 106, 120);
             Controls.Add(lblInfo);
 
             Button btnOk = new Button();
             btnOk.Name = "btnDanOk";
             btnOk.Text = "确定";
-            btnOk.Location = new Point(530, 616);
+            btnOk.Location = new Point(530, 674);
             btnOk.Size = new Size(84, 30);
             btnOk.Click += btnOk_Click;
             Controls.Add(btnOk);
 
             Button btnCancel = new Button();
             btnCancel.Text = "取消";
-            btnCancel.Location = new Point(624, 616);
+            btnCancel.Location = new Point(624, 674);
             btnCancel.Size = new Size(84, 30);
             btnCancel.DialogResult = DialogResult.Cancel;
             Controls.Add(btnCancel);
@@ -1631,6 +2061,13 @@ namespace OsuFilterSync
             nudRestSec.Enabled = true;
         }
 
+        private void SyncUnifyEnabled()
+        {
+            bool on = chkUnifyBpm != null && chkUnifyBpm.Checked;
+            if (nudUnifiedBpm != null) nudUnifiedBpm.Enabled = on;
+            if (cboMultiBpm != null) cboMultiBpm.Enabled = on;
+        }
+
         private void SyncFadeEnabled()
         {
             bool fi = chkFadeIn != null && chkFadeIn.Checked;
@@ -1663,6 +2100,10 @@ namespace OsuFilterSync
             opt.FadeInPct = (int)nudFadeInPct.Value;
             opt.FadeOutSec = chkFadeOut.Checked ? (double)nudFadeOutSec.Value : 0.0;
             opt.FadeOutPct = (int)nudFadeOutPct.Value;
+            opt.UnifyBpm = chkUnifyBpm.Checked;
+            opt.UnifiedBpm = (double)nudUnifiedBpm.Value;
+            int multi = cboMultiBpm.SelectedIndex;
+            opt.MultiBpmMode = multi == 1 ? "proportional" : (multi == 2 ? "relabel" : "strict");
             opt.Maps = new List<BeatmapInfo>(order);
             Options = opt;
             DialogResult = DialogResult.OK;
