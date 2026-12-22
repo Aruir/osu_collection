@@ -65,3 +65,10 @@ test_event_osu/
 /test_key_osu/
 /test_cn_osu/
 /test_app_*/
+
+/scan_cache.tsv
+/ui_settings.txt
+
+/pr1/
+/ui_settings.txt
+/overlay_cursor.ini

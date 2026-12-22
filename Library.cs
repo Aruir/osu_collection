@@ -26,6 +26,7 @@ namespace OsuFilterSync
         // 有新谱面等着加入列表（已安静 2 秒）：让正在跑的大批分析先停一下
         private bool libDirtyReady { get { lock (libLock) return (libDirty.Count > 0 || libResync) && (DateTime.UtcNow - libLastEvent).TotalSeconds >= 2; } }
         private Thread libThread;              // 正在解析新文件或分析的后台线程
+        private bool libCallingScan;           // 自动库触发的扫描：不跑手动分析的整套流程，交给 LibAnalyze 后台按空闲/打图暂停调度
         private volatile bool libWorking, libPlaying, libClosing, libAnalyzing, libSlow;
         private DateTime libRefreshed = DateTime.MinValue;
         private string libText = "";
@@ -121,7 +122,9 @@ namespace OsuFilterSync
         {
             libScannedDir = dir;
             LibWatch(dir); // 先监视再扫描，扫描期间下载的谱面也不会漏
-            btnScan_Click(this, EventArgs.Empty);
+            libCallingScan = true;
+            try { btnScan_Click(this, EventArgs.Empty); }
+            finally { libCallingScan = false; }
         }
 
         private bool LibCombosOpen()

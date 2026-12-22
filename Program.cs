@@ -227,6 +227,115 @@ namespace OsuFilterSync
     // =====================================================================
     // ManiaMapAnalyser (Mixed) 批处理
     // =====================================================================
+    internal static class ScanCacheStore
+    {
+        private static string Enc(string s)
+        {
+            if (s == null) s = "";
+            return Convert.ToBase64String(Encoding.UTF8.GetBytes(s));
+        }
+
+        private static string Dec(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            try { return Encoding.UTF8.GetString(Convert.FromBase64String(s)); }
+            catch { return ""; }
+        }
+
+        public static string CachePath { get { return Path.Combine(AnalyzerService.BaseDir, "scan_cache.tsv"); } }
+
+        public static void Save(string osuDir, ScanResult r)
+        {
+            try
+            {
+                if (r == null) return;
+                string dir = (osuDir ?? "").Trim().TrimEnd('\\', '/');
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("OFS_SCAN_CACHE\t1\t" + Enc(dir) + "\t" + DateTime.Now.ToString("o", CultureInfo.InvariantCulture) + "\t" +
+                    r.FilesTotal.ToString(CultureInfo.InvariantCulture) + "\t" + r.Parsed.ToString(CultureInfo.InvariantCulture) + "\t" +
+                    r.Empty.ToString(CultureInfo.InvariantCulture) + "\t" + r.Failed.ToString(CultureInfo.InvariantCulture));
+                for (int i = 0; i < r.All.Count; i++)
+                {
+                    BeatmapInfo b = r.All[i];
+                    sb.AppendLine(string.Join("\t", new string[] {
+                        (b.Md5 ?? "").ToLowerInvariant(), Enc(b.FullPath), Enc(b.Folder), Enc(b.Title), Enc(b.TitleUnicode),
+                        Enc(b.Artist), Enc(b.ArtistUnicode), Enc(b.Version), Enc(b.Creator),
+                        b.Mode.ToString(CultureInfo.InvariantCulture), b.Total.ToString(CultureInfo.InvariantCulture),
+                        b.Sliders.ToString(CultureInfo.InvariantCulture), b.Holds.ToString(CultureInfo.InvariantCulture),
+                        b.LnPct.ToString(CultureInfo.InvariantCulture),
+                        b.HP.ToString("R", CultureInfo.InvariantCulture), b.CS.ToString("R", CultureInfo.InvariantCulture),
+                        b.OD.ToString("R", CultureInfo.InvariantCulture), b.AR.ToString("R", CultureInfo.InvariantCulture),
+                        b.Bpm.ToString("R", CultureInfo.InvariantCulture), b.LengthSec.ToString("R", CultureInfo.InvariantCulture)
+                    }));
+                }
+                string path = CachePath;
+                string tmp = path + ".tmp";
+                File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(false));
+                File.Copy(tmp, path, true);
+                try { File.Delete(tmp); } catch { }
+            }
+            catch { }
+        }
+
+        public static ScanResult TryLoad(string osuDir)
+        {
+            try
+            {
+                string want = (osuDir ?? "").Trim().TrimEnd('\\', '/');
+                if (want.Length == 0) return null;
+                string path = CachePath;
+                if (!File.Exists(path)) return null;
+                string[] lines = File.ReadAllLines(path, Encoding.UTF8);
+                if (lines.Length == 0) return null;
+                string[] h = lines[0].Split('\t');
+                if (h.Length < 8 || h[0] != "OFS_SCAN_CACHE" || h[1] != "1") return null;
+                string cachedDir = Dec(h[2]).Trim().TrimEnd('\\', '/');
+                if (!string.Equals(cachedDir, want, StringComparison.OrdinalIgnoreCase)) return null;
+                ScanResult r = new ScanResult();
+                int.TryParse(h[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out r.FilesTotal);
+                int.TryParse(h[5], NumberStyles.Integer, CultureInfo.InvariantCulture, out r.Parsed);
+                int.TryParse(h[6], NumberStyles.Integer, CultureInfo.InvariantCulture, out r.Empty);
+                int.TryParse(h[7], NumberStyles.Integer, CultureInfo.InvariantCulture, out r.Failed);
+                for (int i = 1; i < lines.Length; i++)
+                {
+                    string line = lines[i];
+                    if (string.IsNullOrEmpty(line)) continue;
+                    string[] p = line.Split('\t');
+                    if (p.Length < 20) continue;
+                    if (p[0].Length != 32) continue;
+                    BeatmapInfo b = new BeatmapInfo();
+                    b.Md5 = p[0].ToLowerInvariant();
+                    b.FullPath = Dec(p[1]);
+                    b.Folder = Dec(p[2]);
+                    b.Title = Dec(p[3]);
+                    b.TitleUnicode = Dec(p[4]);
+                    b.Artist = Dec(p[5]);
+                    b.ArtistUnicode = Dec(p[6]);
+                    b.Version = Dec(p[7]);
+                    b.Creator = Dec(p[8]);
+                    int.TryParse(p[9], NumberStyles.Integer, CultureInfo.InvariantCulture, out b.Mode);
+                    int.TryParse(p[10], NumberStyles.Integer, CultureInfo.InvariantCulture, out b.Total);
+                    int.TryParse(p[11], NumberStyles.Integer, CultureInfo.InvariantCulture, out b.Sliders);
+                    int.TryParse(p[12], NumberStyles.Integer, CultureInfo.InvariantCulture, out b.Holds);
+                    int.TryParse(p[13], NumberStyles.Integer, CultureInfo.InvariantCulture, out b.LnPct);
+                    double.TryParse(p[14], NumberStyles.Float, CultureInfo.InvariantCulture, out b.HP);
+                    double.TryParse(p[15], NumberStyles.Float, CultureInfo.InvariantCulture, out b.CS);
+                    double.TryParse(p[16], NumberStyles.Float, CultureInfo.InvariantCulture, out b.OD);
+                    double.TryParse(p[17], NumberStyles.Float, CultureInfo.InvariantCulture, out b.AR);
+                    double.TryParse(p[18], NumberStyles.Float, CultureInfo.InvariantCulture, out b.Bpm);
+                    double.TryParse(p[19], NumberStyles.Float, CultureInfo.InvariantCulture, out b.LengthSec);
+                    r.All.Add(b);
+                }
+                if (r.All.Count == 0) return null;
+                return r;
+            }
+            catch { return null; }
+        }
+    }
+
+    // =====================================================================
+    // ManiaMapAnalyser (Mixed) 批处理
+    // =====================================================================
     internal sealed class AnalyzerItem
     {
         public double Star;
@@ -2187,7 +2296,7 @@ namespace OsuFilterSync
     internal sealed partial class MainForm : Form
     {
         private TextBox txtPath, txtColl, txtSearch, txtRcSearch, txtLnSearch;
-        private Button btnBrowse, btnScan, btnAnalyze, btnSync, btnKeySelect, btnInject, btnConvert, btnSpeedBatch, btnConvertCur, btnSpeedCur, btnPack, btnDan, btnZoomOut, btnZoomIn, btnSelectAll, btnClearSel, btnClearCond;
+        private Button btnBrowse, btnScan, btnSync, btnKeySelect, btnInject, btnConvert, btnSpeedBatch, btnConvertCur, btnSpeedCur, btnPack, btnDan, btnZoomOut, btnZoomIn, btnSelectAll, btnClearSel, btnClearCond;
         private CheckBox chkAuto, chkOnlyAnalyzed, chkGameHook;
         private ComboBox cboLnMin, cboLnMax, cboStarMin, cboStarMax;
         private ComboBox cboKeyCount;
@@ -2196,7 +2305,7 @@ namespace OsuFilterSync
         private ComboBox cboDlnMinOp, cboDlnMinVal, cboDlnMaxOp, cboDlnMaxVal;
         private NumericUpDown nudLnMin, nudLnMax, nudStarMin, nudStarMax;
         private UiTheme.ThemeProgressBar prg;
-        private Label lblOsuStatus, lblProgress, lblSummary, lblCur, lblZoom, lblSelected;
+        private Label lblOsuStatus, lblProgress, lblSummary, lblCur, lblCurInfo, lblZoom, lblSelected;
         private CheckBox chkTopMost, chkAutoHide;
         private Button btnSimple;
         private Label lblDrag;
@@ -2222,7 +2331,7 @@ namespace OsuFilterSync
         private readonly ToolTip tips = new ToolTip();
         private readonly List<ComboDropDownTip> comboTips = new List<ComboDropDownTip>();
         private const int SimpleW = 620;
-        private const int SimpleH = 200;
+        private const int SimpleH = 220;
         [DllImport("user32.dll")] private static extern bool ReleaseCapture();
         [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
 
@@ -2257,6 +2366,8 @@ namespace OsuFilterSync
             suppressFilter = true;
             txtColl.Text = "";
             cboLnMax.SelectedIndex = 0;
+            string savedDir = LoadOsuDirSetting();
+            if (savedDir.Length > 0 && Directory.Exists(savedDir)) txtPath.Text = savedDir;
             suppressFilter = false;
             CaptureBaseLayout();
             KeyPreview = true;
@@ -2266,6 +2377,7 @@ namespace OsuFilterSync
             ApplyZoom(LoadZoomSetting());
             timer.Start();
             UiTheme.Apply(this, true);
+            TryLoadScanCache();
             Shown += delegate { StartOverlay(); }; // 游戏内搜索面板（tosu 插件），见 Overlay.cs
         }
 
@@ -2391,14 +2503,12 @@ namespace OsuFilterSync
             lblOsuStatus = MakeLabel("lblOsuStatus", "osu! 进程：检测中…", 86, 114, true);
             Controls.Add(lblOsuStatus);
 
-            btnScan = MakeButton("btnScan", "扫描谱面", 18, 138, 110, 34);
-            btnAnalyze = MakeButton("btnAnalyze", "分析当前列表（Mixed）", 134, 138, 200, 34);
-            btnConvert = MakeButton("btnConvert", "转化谱面…", 340, 138, 110, 34);
-            btnSpeedBatch = MakeButton("btnSpeedBatch", "倍速谱面…", 456, 138, 150, 34);
-            btnPack = MakeButton("btnPack", "曲包打包…", 612, 138, 110, 34);
-            btnDan = MakeButton("btnDan", "合成段位…", 728, 138, 110, 34);
+            btnScan = MakeButton("btnScan", "扫描并分析", 18, 138, 190, 34);
+            btnConvert = MakeButton("btnConvert", "转化谱面…", 214, 138, 110, 34);
+            btnSpeedBatch = MakeButton("btnSpeedBatch", "倍速谱面…", 330, 138, 150, 34);
+            btnPack = MakeButton("btnPack", "曲包打包…", 486, 138, 110, 34);
+            btnDan = MakeButton("btnDan", "合成段位…", 602, 138, 110, 34);
             Controls.Add(btnScan);
-            Controls.Add(btnAnalyze);
             Controls.Add(btnConvert);
             Controls.Add(btnSpeedBatch);
             Controls.Add(btnPack);
@@ -2534,6 +2644,10 @@ namespace OsuFilterSync
             lblCur.Size = new Size(430, 22);
             lblCur.AutoEllipsis = true;
             Controls.Add(lblCur);
+            lblCurInfo = MakeLabel("lblCurInfo", "主键型：— ｜ LN占比：— ｜ Sunny星数：— ｜ 常规难度：— ｜ LN难度：—", 18, 450, false);
+            lblCurInfo.Size = new Size(984, 20);
+            lblCurInfo.AutoEllipsis = true;
+            Controls.Add(lblCurInfo);
             btnConvertCur = MakeButton("btnConvertCur", "转化当前谱面", 452, 424, 118, 27);
             btnSpeedCur = MakeButton("btnSpeedCur", "倍速当前谱面", 574, 424, 118, 27);
             Controls.Add(btnConvertCur);
@@ -2545,14 +2659,14 @@ namespace OsuFilterSync
             Controls.Add(btnClearSel);
             Controls.Add(lblSelected);
 
-            lblSummary = MakeLabel("lblSummary", "请选择 osu! 目录并点击「扫描谱面」。", 18, 456, false);
+            lblSummary = MakeLabel("lblSummary", "请选择 osu! 目录并点击「扫描并分析」。", 18, 476, false);
             lblSummary.Size = new Size(984, 40);
             Controls.Add(lblSummary);
 
             lst = new ListView();
             lst.Name = "lst";
-            lst.Location = new Point(18, 500);
-            lst.Size = new Size(984, 262);
+            lst.Location = new Point(18, 520);
+            lst.Size = new Size(984, 242);
             lst.View = View.Details;
             lst.VirtualMode = true;
             lst.FullRowSelect = true;
@@ -2572,7 +2686,7 @@ namespace OsuFilterSync
             Controls.Add(lst);
             new ListViewCellTip(lst, MainCellText);
 
-            Label hint = MakeLabel("lblHint", "提示：条件即时筛选；勾选后「同步」「转化谱面…」「倍速谱面…」「曲包打包…」「合成段位…」只处理勾选谱面（列表上方可全选/清空）；「转化/倍速当前谱面」针对游戏当前选中谱面，新谱面自动加入并分析。\r\n自动同步与实时筛选按当前筛选结果全部生效；右上角可缩放（Ctrl+0 复位）、「置顶」保持窗口最前、「简化」一键切小窗（Esc 退出）；星数/键型/难度筛选需先点「分析当前列表（Mixed）」。", 18, 768, false);
+            Label hint = MakeLabel("lblHint", "提示：条件即时筛选；勾选后「同步」「转化谱面…」「倍速谱面…」「曲包打包…」「合成段位…」只处理勾选谱面（列表上方可全选/清空）；「转化/倍速当前谱面」针对游戏当前选中谱面，新谱面自动加入并分析。\r\n自动同步与实时筛选按当前筛选结果全部生效；右上角可缩放（Ctrl+0 复位）、「置顶」保持窗口最前、「简化」一键切小窗（Esc 退出）；「扫描并分析」同时完成扫描与星数/键型/难度分析。", 18, 768, false);
             hint.Size = new Size(984, 46);
             hint.ForeColor = Color.FromArgb(120, 126, 140);
             Controls.Add(hint);
@@ -2585,7 +2699,6 @@ namespace OsuFilterSync
         {
             btnBrowse.Click += btnBrowse_Click;
             btnScan.Click += btnScan_Click;
-            btnAnalyze.Click += btnAnalyze_Click;
             btnSync.Click += btnSync_Click;
             btnConvert.Click += btnConvert_Click;
             btnSpeedBatch.Click += btnSpeedBatch_Click;
@@ -2606,6 +2719,7 @@ namespace OsuFilterSync
             btnInject.Click += btnInject_Click;
             txtPath.TextChanged += delegate
             {
+                bool changed = false;
                 if (!suppressFilter)
                 {
                     allItems = null;
@@ -2616,10 +2730,17 @@ namespace OsuFilterSync
                     pendingSync = false;
                     lst.VirtualListSize = 0;
                     lst.Invalidate();
-                    lblSummary.Text = "目录已更改，请点击「扫描谱面」。";
+                    lblSummary.Text = "目录已更改，请点击「扫描并分析」。";
                     prg.Value = 0;
                     UpdateButtonStates();
                     UpdateGameFilter();
+                    changed = true;
+                }
+                string dirNow = (txtPath.Text ?? "").Trim();
+                if (dirNow.Length > 0 && Directory.Exists(dirNow))
+                {
+                    SaveOsuDirSetting();
+                    if (changed && !busy) TryLoadScanCache();
                 }
                 UpdateOsuStatus();
             };
@@ -2714,7 +2835,7 @@ namespace OsuFilterSync
             List<string> keys = CollectDominantKeys();
             if (keys.Count == 0)
             {
-                MessageBox.Show("还没有分析过的谱面。请先点「分析当前列表（Mixed）」得到主键型数据。", "选择主键型", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show("还没有分析过的谱面。请先点「扫描并分析」得到主键型数据。", "选择主键型", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
             List<string> picked = KeySelectDialog.Choose(this, keys, selectedKeys);
@@ -2734,7 +2855,6 @@ namespace OsuFilterSync
         {
             btnScan.Enabled = !busy;
             btnBrowse.Enabled = !busy;
-            btnAnalyze.Enabled = !busy && allItems != null && results != null && results.Count > 0;
             btnSync.Enabled = !busy && allItems != null && selectedMd5s.Count > 0;
             btnConvert.Enabled = !busy && allItems != null && selectedMd5s.Count > 0;
             btnSpeedBatch.Enabled = !busy && allItems != null && selectedMd5s.Count > 0;
@@ -2771,9 +2891,90 @@ namespace OsuFilterSync
             if (!string.IsNullOrEmpty(picked)) txtPath.Text = picked;
         }
 
+        private string SettingsPath { get { return Path.Combine(AnalyzerService.BaseDir, "ui_settings.txt"); } }
+
+        private string LoadOsuDirSetting()
+        {
+            try
+            {
+                if (File.Exists(SettingsPath))
+                {
+                    string[] lines = File.ReadAllLines(SettingsPath, Encoding.UTF8);
+                    for (int i = 0; i < lines.Length; i++)
+                    {
+                        string line = lines[i] ?? "";
+                        if (line.StartsWith("osu_dir=", StringComparison.Ordinal))
+                        {
+                            string v = line.Substring(8).Trim();
+                            if (v.Length > 0) return v;
+                        }
+                    }
+                }
+                string legacy = Path.Combine(AnalyzerService.BaseDir, "osu_dir.txt");
+                if (File.Exists(legacy))
+                {
+                    string v = (File.ReadAllText(legacy, Encoding.UTF8) ?? "").Trim();
+                    if (v.Length > 0) return v;
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        private void SaveOsuDirSetting()
+        {
+            try
+            {
+                string dir = (txtPath.Text ?? "").Trim();
+                Dictionary<string, string> kv = new Dictionary<string, string>(StringComparer.Ordinal);
+                if (File.Exists(SettingsPath))
+                {
+                    string[] old = File.ReadAllLines(SettingsPath, Encoding.UTF8);
+                    for (int i = 0; i < old.Length; i++)
+                    {
+                        string line = old[i] ?? "";
+                        int eq = line.IndexOf('=');
+                        if (eq > 0) kv[line.Substring(0, eq)] = line.Substring(eq + 1);
+                    }
+                }
+                if (dir.Length == 0) kv.Remove("osu_dir"); else kv["osu_dir"] = dir;
+                StringBuilder sb = new StringBuilder();
+                foreach (KeyValuePair<string, string> p in kv) sb.AppendLine(p.Key + "=" + p.Value);
+                File.WriteAllText(SettingsPath, sb.ToString(), new UTF8Encoding(false));
+                // 与合并自 PR 的 Overlay / Launch / Library 共用目录记忆清单
+                string legacy = Path.Combine(AnalyzerService.BaseDir, "osu_dir.txt");
+                if (dir.Length == 0) { if (File.Exists(legacy)) File.Delete(legacy); }
+                else File.WriteAllText(legacy, dir, new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        private void TryLoadScanCache()
+        {
+            string dir = (txtPath.Text ?? "").Trim();
+            if (dir.Length == 0 || !Directory.Exists(dir)) return;
+            ScanResult r = ScanCacheStore.TryLoad(dir);
+            if (r == null || r.All == null || r.All.Count == 0) return;
+            lastResult = r;
+            allItems = r.All;
+            int analyzed = 0;
+            for (int i = 0; i < allItems.Count; i++)
+            {
+                AnalyzerService.ApplyCache(allItems[i]);
+                if (allItems[i].Analyzed) analyzed++;
+            }
+            selectedMd5s.Clear();
+            UpdateSelectedLabel();
+            PopulateDifficultyValues();
+            ApplyFilters();
+            prg.Value = 100;
+            lblProgress.Text = string.Format("已加载本地缓存：{0} 个难度（已分析 {1} 个）", allItems.Count, analyzed);
+        }
+
         private void btnScan_Click(object sender, EventArgs e)
         {
             if (busy) return;
+            bool autoAnalyze = !libCallingScan; // Library 自动库触发的扫描交给 LibAnalyze 后台按空闲调度
             string dir = (txtPath.Text ?? "").Trim();
             if (dir.Length == 0 || !Directory.Exists(dir))
             {
@@ -2786,114 +2987,103 @@ namespace OsuFilterSync
                 MessageBox.Show("该目录下没有 Songs 文件夹：\n" + songs, "目录无效", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
+            SaveOsuDirSetting();
             suppressFilter = true;
-            try
+            SetBusy(true);
+            prg.Value = 0;
+            lblProgress.Text = "正在扫描谱面…";
+            pendingSync = false;
+            selectedMd5s.Clear();
+            UpdateSelectedLabel();
+            BackgroundWorker w = new BackgroundWorker();
+            w.WorkerReportsProgress = true;
+            w.DoWork += delegate(object s2, DoWorkEventArgs e2)
             {
-                SetBusy(true);
-                prg.Value = 0;
-                lblProgress.Text = "正在扫描谱面…";
-                pendingSync = false;
-                selectedMd5s.Clear();
-                UpdateSelectedLabel();
-                BackgroundWorker w = new BackgroundWorker();
-                w.WorkerReportsProgress = true;
-                w.DoWork += delegate(object s2, DoWorkEventArgs e2) { e2.Result = Scanner.Scan(dir, w); };
-                w.ProgressChanged += delegate(object s2, ProgressChangedEventArgs e2)
-                {
-                    prg.Value = Math.Max(0, Math.Min(100, e2.ProgressPercentage));
-                    string m = e2.UserState as string;
-                    if (!string.IsNullOrEmpty(m)) lblProgress.Text = m;
-                };
-                w.RunWorkerCompleted += delegate(object s2, RunWorkerCompletedEventArgs e2)
+                ScanResult sr = Scanner.Scan(dir, w);
+                ScanCacheStore.Save(dir, sr);
+                e2.Result = sr;
+            };
+            w.ProgressChanged += delegate(object s2, ProgressChangedEventArgs e2)
+            {
+                prg.Value = Math.Max(0, Math.Min(100, e2.ProgressPercentage));
+                string m = e2.UserState as string;
+                if (!string.IsNullOrEmpty(m)) lblProgress.Text = m;
+            };
+            w.RunWorkerCompleted += delegate(object s2, RunWorkerCompletedEventArgs e2)
+            {
+                if (e2.Error != null)
                 {
                     suppressFilter = false;
                     SetBusy(false);
-                    if (e2.Error != null)
-                    {
-                        lblProgress.Text = "扫描失败";
-                        MessageBox.Show("扫描失败：" + e2.Error.Message, "扫描失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                        return;
-                    }
-                    ScanResult r = (ScanResult)e2.Result;
-                    lastResult = r;
-                    allItems = r.All;
-                    for (int i = 0; i < allItems.Count; i++) AnalyzerService.ApplyCache(allItems[i]);
-                    PopulateDifficultyValues();
-                    prg.Value = 100;
-                    lblProgress.Text = string.Format("扫描完成：{0} 个 .osu，去重后 {1} 个 mania 难度", r.FilesTotal, r.All.Count);
-                    ApplyFilters();
-                };
-                w.RunWorkerAsync();
-            }
-            finally
-            {
-                // 注意：异步期间保持 suppressFilter=true 会阻止定时器自动同步；完成回调里已置回 false。
-            }
+                    lblProgress.Text = "扫描失败";
+                    MessageBox.Show("扫描失败：" + e2.Error.Message, "扫描失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+                ScanResult r = (ScanResult)e2.Result;
+                lastResult = r;
+                allItems = r.All;
+                for (int i = 0; i < allItems.Count; i++) AnalyzerService.ApplyCache(allItems[i]);
+                PopulateDifficultyValues();
+                suppressFilter = false;
+                prg.Value = 100;
+                lblProgress.Text = string.Format("扫描完成：{0} 个 .osu，去重后 {1} 个 mania 难度", r.FilesTotal, r.All.Count);
+                ApplyFilters();
+                if (autoAnalyze) StartAnalysis(allItems);
+                else SetBusy(false);
+            };
+            w.RunWorkerAsync();
         }
 
-        private void btnAnalyze_Click(object sender, EventArgs e)
+        private void StartAnalysis(List<BeatmapInfo> items)
         {
-            if (busy) return;
-            if (allItems == null)
-            {
-                MessageBox.Show("请先扫描谱面。", "分析", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
-            }
-            if (results == null || results.Count == 0)
-            {
-                MessageBox.Show("当前列表为空。请先放宽筛选条件（如取消星数/键型/难度条件），再点「分析当前列表（Mixed）」。", "没有可分析的谱面", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
-            }
+            if (items == null || items.Count == 0) { SetBusy(false); return; }
             string why;
             if (!AnalyzerService.Available(out why))
             {
-                MessageBox.Show(why + "\n\n分析需要程序目录下的 node\\node.exe（或系统 Node.js）以及 analyzer 文件夹（analyze_batch.mjs、js、node_modules）。", "无法分析", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                SetBusy(false);
+                lblProgress.Text = string.Format("扫描完成：{0} 个难度（未分析：分析器不可用 — {1}）", items.Count, why);
                 return;
             }
-            List<BeatmapInfo> items = new List<BeatmapInfo>(results);
+            List<BeatmapInfo> todo = new List<BeatmapInfo>(items);
             suppressFilter = true;
-            try
+            SetBusy(true);
+            prg.Value = 0;
+            lblProgress.Text = "正在分析（Mixed）…";
+            pendingSync = false;
+            BackgroundWorker w = new BackgroundWorker();
+            w.WorkerReportsProgress = true;
+            w.DoWork += delegate(object s2, DoWorkEventArgs e2) { e2.Result = AnalyzerService.Analyze(todo, w); };
+            w.ProgressChanged += delegate(object s2, ProgressChangedEventArgs e2)
             {
-                SetBusy(true);
-                prg.Value = 0;
-                lblProgress.Text = "正在分析（Mixed）…";
-                pendingSync = false;
-                BackgroundWorker w = new BackgroundWorker();
-                w.WorkerReportsProgress = true;
-                w.DoWork += delegate(object s2, DoWorkEventArgs e2) { e2.Result = AnalyzerService.Analyze(items, w); };
-                w.ProgressChanged += delegate(object s2, ProgressChangedEventArgs e2)
+                prg.Value = Math.Max(0, Math.Min(100, e2.ProgressPercentage));
+                string m = e2.UserState as string;
+                lblProgress.Text = string.IsNullOrEmpty(m) ? "正在分析…" : m;
+            };
+            w.RunWorkerCompleted += delegate(object s2, RunWorkerCompletedEventArgs e2)
+            {
+                suppressFilter = false;
+                SetBusy(false);
+                if (e2.Error != null)
                 {
-                    prg.Value = Math.Max(0, Math.Min(100, e2.ProgressPercentage));
-                    string m = e2.UserState as string;
-                    lblProgress.Text = string.IsNullOrEmpty(m) ? "正在分析…" : m;
-                };
-                w.RunWorkerCompleted += delegate(object s2, RunWorkerCompletedEventArgs e2)
+                    lblProgress.Text = "分析失败";
+                    MessageBox.Show("分析失败：" + e2.Error.Message, "分析失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
+                AnalyzeOutcome o = (AnalyzeOutcome)e2.Result;
+                prg.Value = 100;
+                lblProgress.Text = o.Total == 0
+                    ? string.Format("扫描并分析完成：无需分析（全部 {0} 个已有缓存）", o.Cached)
+                    : string.Format("扫描并分析完成：新分析 {0} 个，缓存命中 {1} 个，失败 {2} 个", o.Done, o.Cached, o.Failed);
+                PopulateDifficultyValues();
+                ApplyFilters();
+                if (o.Failed > 0)
                 {
-                    suppressFilter = false;
-                    SetBusy(false);
-                    if (e2.Error != null)
-                    {
-                        lblProgress.Text = "分析失败";
-                        MessageBox.Show("分析失败：" + e2.Error.Message, "分析失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                        return;
-                    }
-                    AnalyzeOutcome o = (AnalyzeOutcome)e2.Result;
-                    prg.Value = 100;
-                    lblProgress.Text = o.Total == 0
-                        ? string.Format("无需分析：列表中的谱面都已有缓存（{0} 个）", o.Cached)
-                        : string.Format("分析完成：新分析 {0} 个，缓存命中 {1} 个，失败 {2} 个", o.Done, o.Cached, o.Failed);
-                    PopulateDifficultyValues();
-                    ApplyFilters();
-                    if (o.Failed > 0)
-                    {
-                        StringBuilder sb = new StringBuilder();
-                        for (int i = 0; i < o.Errors.Count; i++) sb.AppendLine(o.Errors[i]);
-                        MessageBox.Show("有 " + o.Failed + " 个谱面分析失败（其余已正常分析）：\n" + sb.ToString(), "部分分析失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    }
-                };
-                w.RunWorkerAsync();
-            }
-            finally { }
+                    StringBuilder sb = new StringBuilder();
+                    for (int i = 0; i < o.Errors.Count; i++) sb.AppendLine(o.Errors[i]);
+                    MessageBox.Show("有 " + o.Failed + " 个谱面分析失败（其余已正常分析）：\n" + sb.ToString(), "部分分析失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            };
+            w.RunWorkerAsync();
         }
 
         private void PopulateDifficultyValues()
@@ -3181,7 +3371,7 @@ namespace OsuFilterSync
             if (busy) return;
             if (allItems == null)
             {
-                MessageBox.Show("请先扫描谱面。", "同步", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show("请先点击「扫描并分析」。", "同步", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
             string name = (txtColl.Text ?? "").Trim();
@@ -3865,8 +4055,7 @@ namespace OsuFilterSync
             PutCtrl("lblOsuStatus", pathX, 60, 0, 4);
 
             x = DPI(10);
-            x = PutCtrlH("btnScan", x, 86, 74, 28, 4);
-            x = PutCtrlH("btnAnalyze", x, 86, 118, 28, 4);
+            x = PutCtrlH("btnScan", x, 86, 88, 28, 4);
             x = PutCtrlH("btnConvert", x, 86, 70, 28, 4);
             x = PutCtrlH("btnSpeedBatch", x, 86, 70, 28, 4);
             x = PutCtrlH("btnPack", x, 86, 66, 28, 4);
@@ -3958,16 +4147,18 @@ namespace OsuFilterSync
 
             Control lc = CtlByName("lblCur");
             if (lc != null) { lc.Location = new Point(DPI(10), DPI(374)); lc.Size = new Size(W - DPI(10) - DPI(186), DPI(22)); }
+            Control lci = CtlByName("lblCurInfo");
+            if (lci != null) { lci.Location = new Point(DPI(10), DPI(396)); lci.Size = new Size(W - DPI(20), DPI(18)); }
             Control bcc = CtlByName("btnConvertCur");
             if (bcc != null) { bcc.Location = new Point(W - DPI(10) - DPI(176), DPI(370)); bcc.Size = new Size(DPI(86), DPI(27)); }
             Control bsc = CtlByName("btnSpeedCur");
             if (bsc != null) { bsc.Location = new Point(W - DPI(10) - DPI(86), DPI(370)); bsc.Size = new Size(DPI(86), DPI(27)); }
 
             Control ls = CtlByName("lblSummary");
-            if (ls != null) { ls.Location = new Point(DPI(10), DPI(398)); ls.Size = new Size(W - DPI(20), DPI(34)); }
+            if (ls != null) { ls.Location = new Point(DPI(10), DPI(418)); ls.Size = new Size(W - DPI(20), DPI(34)); }
 
             Control lv = CtlByName("lst");
-            if (lv != null) { lv.Location = new Point(DPI(10), DPI(436)); lv.Size = new Size(W - DPI(20), DPI(138)); }
+            if (lv != null) { lv.Location = new Point(DPI(10), DPI(456)); lv.Size = new Size(W - DPI(20), DPI(118)); }
             int[] cw = { 126, 88, 40, 0, 0, 0, 42, 78, 48, 48 };
             for (int i = 0; i < lst.Columns.Count && i < cw.Length; i++) lst.Columns[i].Width = DPI(cw[i]);
 
@@ -4053,7 +4244,7 @@ namespace OsuFilterSync
                 "lblStar","cboStarMin","nudStarMin","lblStarTo","cboStarMax","nudStarMax","lblKey","btnKeySelect","btnClearCond",
                 "lblRc","cboRcMinOp","cboRcMinVal","lblRcTo","cboRcMaxOp","cboRcMaxVal","txtRcSearch",
                 "lblDln","cboDlnMinOp","cboDlnMinVal","lblDlnTo","cboDlnMaxOp","cboDlnMaxVal","txtLnSearch",
-                "lblSearch","txtSearch","chkGameHook","lblCur","btnConvertCur","btnSpeedCur","lblSummary" };
+                "lblSearch","txtSearch","chkGameHook","lblCur","lblCurInfo","btnConvertCur","btnSpeedCur","lblSummary" };
             for (int i = 0; i < keep.Length; i++) SetVisibleByName(keep[i], true);
 
             foreach (KeyValuePair<Control, float> kv in baseFontSize)
@@ -4130,6 +4321,7 @@ namespace OsuFilterSync
             // 当前选中谱面行
             y = 144;
             SimplePlace("lblCur", 4, y + 2, 400, 20);
+            SimplePlace("lblCurInfo", 4, y + 20, SimpleW - 8, 18);
             SimplePlace("btnConvertCur", SimpleW - 4 - 200, y, 96, 22);
             SimplePlace("btnSpeedCur", SimpleW - 4 - 96, y, 96, 22);
 
@@ -4138,7 +4330,7 @@ namespace OsuFilterSync
             float sumBase;
             if (sumLbl != null && baseFontSize.TryGetValue(sumLbl, out sumBase) && sumBase > 0)
                 sumLbl.Font = new Font(sumLbl.Font.FontFamily, Math.Max(7f, sumBase * 0.85f), sumLbl.Font.Style, GraphicsUnit.Point);
-            SimplePlace("lblSummary", 4, 166, SimpleW - 8, 32);
+            SimplePlace("lblSummary", 4, 184, SimpleW - 8, 32);
 
             ClientSize = new Size(W, H);
             Rectangle wa = Screen.FromControl(this).WorkingArea;
@@ -4211,7 +4403,9 @@ namespace OsuFilterSync
             if (string.IsNullOrEmpty(currentGameMd5))
             {
                 lblCur.Text = "当前选中谱面：—（请先注入 osu! 并进入选歌界面选择谱面）";
+                if (lblCurInfo != null) lblCurInfo.Text = CurInfoText(null);
                 tips.SetToolTip(lblCur, lblCur.Text);
+                if (lblCurInfo != null) tips.SetToolTip(lblCurInfo, lblCurInfo.Text);
                 return;
             }
             if (currentGameMap == null) currentGameMap = FindMapByMd5(currentGameMd5);
@@ -4219,7 +4413,30 @@ namespace OsuFilterSync
                 lblCur.Text = "当前选中谱面：" + (currentGameMap.DisplayTitle ?? "") + " [" + (currentGameMap.Version ?? "") + "]";
             else
                 lblCur.Text = "当前选中谱面：MD5 " + currentGameMd5 + "（不在当前列表，请重新扫描）";
+            if (lblCurInfo != null)
+            {
+                lblCurInfo.Text = CurInfoText(currentGameMap);
+                tips.SetToolTip(lblCurInfo, lblCurInfo.Text);
+            }
             tips.SetToolTip(lblCur, lblCur.Text);
+        }
+
+        private static string CurInfoText(BeatmapInfo b)
+        {
+            if (b == null)
+                return "主键型：— ｜ LN占比：— ｜ Sunny星数：— ｜ 常规难度：— ｜ LN难度：—";
+            string key = "未分析", star = "未分析", rc = "未分析", ln = "未分析";
+            if (b.Analyzed)
+            {
+                key = FilterHelpers.DominantKeyOf(b);
+                if (string.IsNullOrEmpty(key)) key = "—";
+                star = b.SunnyStar.ToString("0.00", CultureInfo.InvariantCulture);
+                string rc2 = "", ln2 = "";
+                FilterHelpers.SplitEstDiff(b.EstDiff ?? "", out rc2, out ln2);
+                rc = string.IsNullOrEmpty(rc2) ? "—" : rc2;
+                ln = string.IsNullOrEmpty(ln2) ? "—" : ln2;
+            }
+            return "主键型：" + key + " ｜ LN占比：" + b.LnPct + "% ｜ Sunny星数：" + star + " ｜ 常规难度：" + rc + " ｜ LN难度：" + ln;
         }
 
         // ---------------------------- 谱面转化 ----------------------------
@@ -4286,7 +4503,7 @@ namespace OsuFilterSync
             if (busy) return;
             if (allItems == null)
             {
-                MessageBox.Show("请先扫描谱面。", "转化谱面", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show("请先点击「扫描并分析」。", "转化谱面", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
             if (selectedMd5s.Count == 0)
@@ -4314,7 +4531,7 @@ namespace OsuFilterSync
             BeatmapInfo b = currentGameMap ?? FindMapByMd5(currentGameMd5);
             if (b == null)
             {
-                MessageBox.Show("当前选中的谱面不在本软件的列表中。\n请先点击「扫描谱面」再试。", "转化当前谱面", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show("当前选中的谱面不在本软件的列表中。\n请先点击「扫描并分析」再试。", "转化当前谱面", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
             ConvertMaps(new List<BeatmapInfo> { b });
@@ -4325,7 +4542,7 @@ namespace OsuFilterSync
             if (busy) return;
             if (allItems == null)
             {
-                MessageBox.Show("请先扫描谱面。", "倍速谱面", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show("请先点击「扫描并分析」。", "倍速谱面", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
             if (selectedMd5s.Count == 0)
@@ -4347,7 +4564,7 @@ namespace OsuFilterSync
             if (busy) return;
             if (allItems == null)
             {
-                MessageBox.Show("请先扫描谱面。", "曲包打包", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show("请先点击「扫描并分析」。", "曲包打包", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
             if (selectedMd5s.Count == 0)
@@ -4369,7 +4586,7 @@ namespace OsuFilterSync
             if (busy) return;
             if (allItems == null)
             {
-                MessageBox.Show("请先扫描谱面。", "合成段位", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show("请先点击「扫描并分析」。", "合成段位", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
             if (selectedMd5s.Count == 0)
@@ -4538,7 +4755,7 @@ namespace OsuFilterSync
             BeatmapInfo b = currentGameMap ?? FindMapByMd5(currentGameMd5);
             if (b == null)
             {
-                MessageBox.Show("当前选中的谱面不在本软件的列表中。\n请先点击「扫描谱面」再试。", "倍速当前谱面", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show("当前选中的谱面不在本软件的列表中。\n请先点击「扫描并分析」再试。", "倍速当前谱面", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
             SpeedMaps(new List<BeatmapInfo> { b });
@@ -4714,7 +4931,7 @@ namespace OsuFilterSync
                 results = new List<BeatmapInfo>();
                 lst.VirtualListSize = 0;
                 lst.Invalidate();
-                lblSummary.Text = "请选择 osu! 目录并点击「扫描谱面」（星数/键型/难度筛选需先点「分析当前列表（Mixed）」）。";
+                lblSummary.Text = "请选择 osu! 目录并点击「扫描并分析」。";
                 UpdateButtonStates();
                 UpdateGameFilter();
                 return;
