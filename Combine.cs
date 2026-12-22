@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -548,6 +548,51 @@ namespace OsuFilterSync
         public double UnifiedBpm = 0;
         public string MultiBpmMode = "strict";
         public List<BeatmapInfo> Maps = new List<BeatmapInfo>();
+        public List<string> StartTimes = new List<string>();
+        public List<string> EndTimes = new List<string>();
+    }
+
+    /// <summary>osu! 编辑器时间戳（mm:ss:fff）解析与格式化。</summary>
+    internal static class DanTime
+    {
+        public static bool TryParse(string text, out long ms)
+        {
+            ms = 0;
+            if (text == null) return false;
+            string t = text.Trim().Replace('：', ':');
+            if (t.Length == 0) return false;
+            string[] p = t.Split(':');
+            if (p.Length != 2 && p.Length != 3) return false;
+            long m, s = 0, f = 0;
+            if (!long.TryParse(p[0].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out m)) return false;
+            if (p.Length == 3)
+            {
+                if (!long.TryParse(p[1].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out s)) return false;
+                string fs = p[2].Trim();
+                if (fs.Length == 0 || fs.Length > 3) return false;
+                if (!long.TryParse(fs, NumberStyles.Integer, CultureInfo.InvariantCulture, out f)) return false;
+                if (fs.Length == 1) f *= 100;
+                else if (fs.Length == 2) f *= 10;
+            }
+            else
+            {
+                if (!long.TryParse(p[1].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out s)) return false;
+            }
+            if (m < 0 || s < 0 || s > 59) return false;
+            ms = (m * 60 + s) * 1000 + f;
+            return true;
+        }
+
+        public static string Format(long ms)
+        {
+            if (ms < 0) ms = 0;
+            long m = ms / 60000;
+            long s = (ms / 1000) % 60;
+            long f = ms % 1000;
+            return m.ToString("00", CultureInfo.InvariantCulture) + ":" +
+                   s.ToString("00", CultureInfo.InvariantCulture) + ":" +
+                   f.ToString("000", CultureInfo.InvariantCulture);
+        }
     }
 
     internal sealed class DanOutcome
@@ -579,6 +624,8 @@ namespace OsuFilterSync
             public List<string[]> Reds = new List<string[]>();
             public List<string> Hits = new List<string>();
             public double Hp = 8, Cs = 4, Od = 8, Ar = 5;
+            public long ClipStartMs;
+            public long ClipEndMs = -1;
         }
 
         private sealed class TLine
@@ -685,6 +732,97 @@ namespace OsuFilterSync
             s.Hits = hco;
             s.Hp = hp; s.Cs = cs; s.Od = od; s.Ar = ar;
             return s;
+        }
+
+        // 按起止时间裁剪源谱面：重写红线/Note 时间轴，并生成裁剪后的音频 wav。
+        private static bool ApplyClip(string ff, string tmpDir, Src s, int index, out string error)
+        {
+            error = "";
+            long st = s.ClipStartMs;
+            long en = s.ClipEndMs;
+            if (en <= st) { error = "起止时间无效"; return false; }
+            string wav = Path.Combine(tmpDir, "clip" + index.ToString(CultureInfo.InvariantCulture) + ".wav");
+            string args = "-y -hide_banner -loglevel error -ss " + AudioTool.Fmt(st / 1000.0, "0.###") +
+                          " -t " + AudioTool.Fmt((en - st) / 1000.0, "0.###") +
+                          " -i " + AudioTool.Quote(s.AudioPath) +
+                          " -vn -ac 2 -ar 44100 -c:a pcm_s16le " + AudioTool.Quote(wav);
+            string ferr;
+            if (!AudioTool.RunArgs(ff, args, 600000, out ferr))
+            {
+                error = "裁剪音频失败" + (ferr.Length > 0 ? "：" + ferr : "");
+                return false;
+            }
+            int ms = AudioTool.DurationMs(ff, wav, out ferr);
+            if (ms <= 0)
+            {
+                error = "读取裁剪音频时长失败" + (ferr.Length > 0 ? "：" + ferr : "");
+                return false;
+            }
+            ClipContents(s, st, en);
+            s.AudioPath = wav;
+            s.DurationMs = ms;
+            return true;
+        }
+
+        private static void ClipContents(Src s, long st, long en)
+        {
+            List<string[]> nr = new List<string[]>();
+            string[] pre = null;
+            for (int i = 0; i < s.Reds.Count; i++)
+            {
+                double tm;
+                if (!double.TryParse(s.Reds[i][0], NumberStyles.Float, CultureInfo.InvariantCulture, out tm)) continue;
+                if (tm <= st) pre = s.Reds[i];
+                else if (tm < en)
+                {
+                    string[] c = (string[])s.Reds[i].Clone();
+                    c[0] = AudioTool.Fmt(tm - st, "0.###");
+                    nr.Add(c);
+                }
+            }
+            if (pre != null)
+            {
+                string[] c = (string[])pre.Clone();
+                c[0] = "0";
+                nr.Insert(0, c);
+            }
+            if (nr.Count == 0)
+                nr.Add(new string[] { "0", "500", "4", "1", "0", "100", "1", "0" });
+            s.Reds = nr;
+
+            List<string> nh = new List<string>();
+            for (int k = 0; k < s.Hits.Count; k++)
+            {
+                string[] f = s.Hits[k].Split(',');
+                if (f.Length < 5) continue;
+                double tmd;
+                int type;
+                if (!double.TryParse(f[2].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out tmd)) continue;
+                if (!int.TryParse(f[3].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out type)) continue;
+                long nt = (long)Math.Round(tmd, MidpointRounding.AwayFromZero);
+                bool longObj = (type & 128) != 0 || (type & 8) != 0;
+                if (longObj && f.Length >= 6)
+                {
+                    int ci = f[5].IndexOf(':');
+                    string endStr = ci >= 0 ? f[5].Substring(0, ci) : f[5];
+                    double endMs;
+                    if (double.TryParse(endStr.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out endMs))
+                    {
+                        long ne = (long)Math.Round(endMs, MidpointRounding.AwayFromZero);
+                        long a = Math.Max(nt, st);
+                        long b = Math.Min(ne, en);
+                        if (nt >= en || ne <= st || b <= a) continue;
+                        f[2] = (a - st).ToString(CultureInfo.InvariantCulture);
+                        f[5] = (b - st).ToString(CultureInfo.InvariantCulture) + (ci >= 0 ? f[5].Substring(ci) : "");
+                        nh.Add(string.Join(",", f));
+                        continue;
+                    }
+                }
+                if (nt < st || nt >= en) continue;
+                f[2] = (nt - st).ToString(CultureInfo.InvariantCulture);
+                nh.Add(string.Join(",", f));
+            }
+            s.Hits = nh;
         }
 
         private static string BuildOsu(DanOptions opt, List<Src> srcs, List<TLine> tls, List<string> hits, double totalMs)
@@ -803,7 +941,34 @@ namespace OsuFilterSync
                         if (o.Errors.Count < 20)
                             o.Errors.Add((maps[i] != null ? (maps[i].DisplayTitle ?? "?") : "?") + " : " + lerr);
                     }
-                    else srcs.Add(s);
+                    else
+                    {
+                        long cs = 0, ce = -1;
+                        string st = (opt.StartTimes != null && i < opt.StartTimes.Count) ? (opt.StartTimes[i] ?? "").Trim() : "";
+                        string en = (opt.EndTimes != null && i < opt.EndTimes.Count) ? (opt.EndTimes[i] ?? "").Trim() : "";
+                        string terr = "";
+                        if (st.Length > 0 && !DanTime.TryParse(st, out cs)) terr = "起始时间格式无效（例 00:11:635）";
+                        else if (en.Length > 0 && !DanTime.TryParse(en, out ce)) terr = "结束时间格式无效（例 03:32:951）";
+                        else
+                        {
+                            if (ce < 0) ce = s.DurationMs;
+                            if (cs < 0 || ce > s.DurationMs || cs >= ce)
+                                terr = "起止时间无效（起始 " + DanTime.Format(Math.Max(0, cs)) + "，结束 " + DanTime.Format(Math.Max(0, ce)) +
+                                       "，音频时长 " + DanTime.Format(s.DurationMs) + "；需满足 0 ≤ 起始 < 结束 ≤ 音频时长）";
+                        }
+                        if (terr.Length > 0)
+                        {
+                            o.Skipped++;
+                            if (o.Errors.Count < 20)
+                                o.Errors.Add((maps[i] != null ? (maps[i].DisplayTitle ?? "?") : "?") + " : " + terr);
+                        }
+                        else
+                        {
+                            s.ClipStartMs = cs;
+                            s.ClipEndMs = ce;
+                            srcs.Add(s);
+                        }
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -828,6 +993,53 @@ namespace OsuFilterSync
                 }
             }
             bool unify = opt.UnifyBpm;
+            bool anyClip = false;
+            for (int i = 0; i < srcs.Count; i++)
+            {
+                if (srcs[i].ClipEndMs >= 0 && (srcs[i].ClipStartMs > 0 || srcs[i].ClipEndMs < srcs[i].DurationMs)) anyClip = true;
+            }
+            string tmpDir = null;
+            if (unify || anyClip)
+            {
+                string[] roots = new string[] { AppDomain.CurrentDomain.BaseDirectory, Path.GetTempPath(), Environment.CurrentDirectory };
+                for (int k = 0; k < roots.Length; k++)
+                {
+                    try
+                    {
+                        string d = Path.Combine(roots[k], "tmp_dan_" + Guid.NewGuid().ToString("N"));
+                        Directory.CreateDirectory(d);
+                        tmpDir = d;
+                        break;
+                    }
+                    catch { }
+                }
+                if (tmpDir == null) { o.Errors.Add("创建临时目录失败：没有可写目录。"); return o; }
+            }
+            if (anyClip)
+            {
+                List<Src> kept = new List<Src>();
+                for (int i = 0; i < srcs.Count; i++)
+                {
+                    Src s = srcs[i];
+                    if (s.ClipEndMs < 0 || (s.ClipStartMs <= 0 && s.ClipEndMs >= s.DurationMs)) { kept.Add(s); continue; }
+                    Report(worker, ref lastReport, i, srcs.Count, "正在裁剪谱面 " + (i + 1) + " / " + srcs.Count + "：" + (s.Map != null ? (s.Map.DisplayTitle ?? "") : ""));
+                    string cerr;
+                    if (!ApplyClip(ff, tmpDir, s, i, out cerr))
+                    {
+                        o.Skipped++;
+                        if (o.Errors.Count < 20)
+                            o.Errors.Add((s.Map != null ? (s.Map.DisplayTitle ?? "?") : "?") + " : " + cerr);
+                        continue;
+                    }
+                    kept.Add(s);
+                }
+                srcs = kept;
+                if (srcs.Count < 2)
+                {
+                    o.Errors.Add("至少需要 2 个可合并的谱面（有效 [" + srcs.Count + "] 个）。");
+                    return o;
+                }
+            }
             string mode = (opt.MultiBpmMode ?? "strict").Trim().ToLowerInvariant();
             if (mode != "strict" && mode != "proportional" && mode != "relabel") mode = "strict";
             double unified = opt.UnifiedBpm;
@@ -866,23 +1078,6 @@ namespace OsuFilterSync
             }
             o.BaseBpm = baseBpm;
 
-            string tmpDir = null;
-            if (unify)
-            {
-                string[] roots = new string[] { AppDomain.CurrentDomain.BaseDirectory, Path.GetTempPath(), Environment.CurrentDirectory };
-                for (int k = 0; k < roots.Length; k++)
-                {
-                    try
-                    {
-                        string d = Path.Combine(roots[k], "tmp_dan_" + Guid.NewGuid().ToString("N"));
-                        Directory.CreateDirectory(d);
-                        tmpDir = d;
-                        break;
-                    }
-                    catch { }
-                }
-                if (tmpDir == null) { o.Errors.Add("创建临时目录失败：没有可写目录。"); return o; }
-            }
             try
             {
                 List<DanPlan> plans = new List<DanPlan>();
@@ -1662,6 +1857,11 @@ namespace OsuFilterSync
         private ListView lvOrder;
         private readonly List<BeatmapInfo> maps;
         private readonly List<BeatmapInfo> order = new List<BeatmapInfo>();
+        private TextBox txtClipStart, txtClipEnd;
+        private Label lblClipHint;
+        private readonly List<string> clipStart = new List<string>();
+        private readonly List<string> clipEnd = new List<string>();
+        private bool loadingClip;
         private string restPath = "";
         public DanOptions Options;
 
@@ -1680,10 +1880,11 @@ namespace OsuFilterSync
         {
             maps = mapsIn ?? new List<BeatmapInfo>();
             for (int i = 0; i < maps.Count; i++) order.Add(maps[i]);
+            for (int i = 0; i < maps.Count; i++) { clipStart.Add(""); clipEnd.Add(""); }
             Text = "合成段位";
             Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
             AutoScaleMode = AutoScaleMode.None;
-            ClientSize = new Size(720, 716);
+            ClientSize = new Size(720, 776);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
@@ -1984,16 +2185,58 @@ namespace OsuFilterSync
             lvOrder.FullRowSelect = true;
             lvOrder.HideSelection = false;
             lvOrder.MultiSelect = false;
-            lvOrder.Columns.Add("#", 40);
-            lvOrder.Columns.Add("谱面", 380);
-            lvOrder.Columns.Add("难度", 240);
+            lvOrder.Columns.Add("#", 34);
+            lvOrder.Columns.Add("谱面", 250);
+            lvOrder.Columns.Add("难度", 196);
+            lvOrder.Columns.Add("起始", 96);
+            lvOrder.Columns.Add("结束", 96);
+            lvOrder.SelectedIndexChanged += new EventHandler(lvOrder_SelectedIndexChanged);
             Controls.Add(lvOrder);
             new ListViewCellTip(lvOrder, null);
+
+            Label lblClip = new Label();
+            lblClip.Text = "裁剪起止时间（选中上方一行后填写）：";
+            lblClip.AutoSize = true;
+            lblClip.Location = new Point(18, 575);
+            Controls.Add(lblClip);
+
+            Label lblClipA = new Label();
+            lblClipA.Text = "起：";
+            lblClipA.AutoSize = true;
+            lblClipA.Location = new Point(238, 575);
+            Controls.Add(lblClipA);
+
+            txtClipStart = new TextBox();
+            txtClipStart.Name = "txtClipStart";
+            txtClipStart.Location = new Point(264, 572);
+            txtClipStart.Size = new Size(96, 23);
+            txtClipStart.TextChanged += new EventHandler(ClipTextChanged);
+            Controls.Add(txtClipStart);
+
+            Label lblClipB = new Label();
+            lblClipB.Text = "止：";
+            lblClipB.AutoSize = true;
+            lblClipB.Location = new Point(368, 575);
+            Controls.Add(lblClipB);
+
+            txtClipEnd = new TextBox();
+            txtClipEnd.Name = "txtClipEnd";
+            txtClipEnd.Location = new Point(394, 572);
+            txtClipEnd.Size = new Size(96, 23);
+            txtClipEnd.TextChanged += new EventHandler(ClipTextChanged);
+            Controls.Add(txtClipEnd);
+
+            lblClipHint = new Label();
+            lblClipHint.Text = "格式 mm:ss:fff（如 00:11:635）；留空=不裁剪，超出部分音频与 note 会被截掉。";
+            lblClipHint.AutoSize = true;
+            lblClipHint.ForeColor = Color.FromArgb(120, 126, 140);
+            lblClipHint.Location = new Point(18, 600);
+            Controls.Add(lblClipHint);
 
             btnUp = new Button();
             btnUp.Name = "btnOrderUp";
             btnUp.Text = "上移";
-            btnUp.Location = new Point(18, 572);
+            btnUp.Location = new Point(18, 624);
             btnUp.Size = new Size(70, 26);
             btnUp.Click += btnUp_Click;
             Controls.Add(btnUp);
@@ -2001,7 +2244,7 @@ namespace OsuFilterSync
             btnDown = new Button();
             btnDown.Name = "btnOrderDown";
             btnDown.Text = "下移";
-            btnDown.Location = new Point(94, 572);
+            btnDown.Location = new Point(94, 624);
             btnDown.Size = new Size(70, 26);
             btnDown.Click += btnDown_Click;
             Controls.Add(btnDown);
@@ -2010,13 +2253,13 @@ namespace OsuFilterSync
             lblOrderHint.Text = "第一行先播放，休息段插在相邻两首之间。";
             lblOrderHint.AutoSize = true;
             lblOrderHint.ForeColor = Color.FromArgb(120, 126, 140);
-            lblOrderHint.Location = new Point(176, 577);
+            lblOrderHint.Location = new Point(176, 629);
             Controls.Add(lblOrderHint);
 
             Label lblInfo = new Label();
             lblInfo.Text = "合成：默认保持各谱面原速拼接，并在每条红线下补绿线 SV（所选谱面最高 BPM ÷ 该段 BPM）保证流速一致；勾选「统一 BPM 并变速各谱面」才变速（可选扩展）。渐入/渐出先分别作用于每个谱面音频（休息段不受影响）再拼接。\r\nBeatmapID=0、BeatmapSetID=-1，可直接上传；合成音频由各谱面音频 + 休息段依次拼接（ffmpeg）。";
             lblInfo.AutoSize = false;
-            lblInfo.Location = new Point(18, 606);
+            lblInfo.Location = new Point(18, 656);
             lblInfo.Size = new Size(684, 58);
             lblInfo.ForeColor = Color.FromArgb(100, 106, 120);
             Controls.Add(lblInfo);
@@ -2024,14 +2267,14 @@ namespace OsuFilterSync
             Button btnOk = new Button();
             btnOk.Name = "btnDanOk";
             btnOk.Text = "确定";
-            btnOk.Location = new Point(530, 674);
+            btnOk.Location = new Point(530, 724);
             btnOk.Size = new Size(84, 30);
             btnOk.Click += btnOk_Click;
             Controls.Add(btnOk);
 
             Button btnCancel = new Button();
             btnCancel.Text = "取消";
-            btnCancel.Location = new Point(624, 674);
+            btnCancel.Location = new Point(624, 724);
             btnCancel.Size = new Size(84, 30);
             btnCancel.DialogResult = DialogResult.Cancel;
             Controls.Add(btnCancel);
@@ -2040,6 +2283,11 @@ namespace OsuFilterSync
             CancelButton = btnCancel;
 
             RefreshOrder();
+            if (lvOrder.Items.Count > 0)
+            {
+                lvOrder.Items[0].Selected = true;
+                lvOrder.Items[0].Focused = true;
+            }
 
             float s = 1f;
             using (Graphics g = CreateGraphics()) s = g.DpiX / 96f;
@@ -2064,6 +2312,8 @@ namespace OsuFilterSync
                 ListViewItem it = new ListViewItem((i + 1).ToString(CultureInfo.InvariantCulture));
                 it.SubItems.Add(order[i].DisplayTitle ?? "");
                 it.SubItems.Add(order[i].Version ?? "");
+                it.SubItems.Add(i < clipStart.Count ? (clipStart[i] ?? "") : "");
+                it.SubItems.Add(i < clipEnd.Count ? (clipEnd[i] ?? "") : "");
                 lvOrder.Items.Add(it);
             }
             lvOrder.EndUpdate();
@@ -2078,6 +2328,10 @@ namespace OsuFilterSync
             BeatmapInfo tmp = order[i];
             order[i] = order[j];
             order[j] = tmp;
+            string ts = i < clipStart.Count ? clipStart[i] : "";
+            if (i < clipStart.Count && j < clipStart.Count) { clipStart[i] = clipStart[j]; clipStart[j] = ts; }
+            string te = i < clipEnd.Count ? clipEnd[i] : "";
+            if (i < clipEnd.Count && j < clipEnd.Count) { clipEnd[i] = clipEnd[j]; clipEnd[j] = te; }
             RefreshOrder();
             lvOrder.Items[j].Selected = true;
             lvOrder.Items[j].Focused = true;
@@ -2085,6 +2339,41 @@ namespace OsuFilterSync
 
         private void btnUp_Click(object sender, EventArgs e) { MoveSelected(-1); }
         private void btnDown_Click(object sender, EventArgs e) { MoveSelected(1); }
+
+        private void lvOrder_SelectedIndexChanged(object sender, EventArgs e)
+        {
+            loadingClip = true;
+            if (lvOrder.SelectedIndices.Count > 0)
+            {
+                int i = lvOrder.SelectedIndices[0];
+                txtClipStart.Text = i < clipStart.Count ? (clipStart[i] ?? "") : "";
+                txtClipEnd.Text = i < clipEnd.Count ? (clipEnd[i] ?? "") : "";
+                txtClipStart.Enabled = true;
+                txtClipEnd.Enabled = true;
+            }
+            else
+            {
+                txtClipStart.Enabled = false;
+                txtClipEnd.Enabled = false;
+            }
+            loadingClip = false;
+        }
+
+        private void ClipTextChanged(object sender, EventArgs e)
+        {
+            if (loadingClip) return;
+            if (lvOrder.SelectedIndices.Count == 0) return;
+            int i = lvOrder.SelectedIndices[0];
+            if (i < 0 || i >= clipStart.Count || i >= clipEnd.Count) return;
+            if (sender == txtClipStart) clipStart[i] = txtClipStart.Text.Trim();
+            else if (sender == txtClipEnd) clipEnd[i] = txtClipEnd.Text.Trim();
+            if (i < lvOrder.Items.Count)
+            {
+                ListViewItem it = lvOrder.Items[i];
+                if (it.SubItems.Count > 3) it.SubItems[3].Text = clipStart[i];
+                if (it.SubItems.Count > 4) it.SubItems[4].Text = clipEnd[i];
+            }
+        }
 
         private void btnRestBrowse_Click(object sender, EventArgs e)
         {
@@ -2134,6 +2423,28 @@ namespace OsuFilterSync
             }
             string version = CombineUtil.OneLine(txtDanVer.Text);
             if (version.Length == 0) version = "Dan";
+            for (int i = 0; i < order.Count; i++)
+            {
+                string a = i < clipStart.Count ? (clipStart[i] ?? "") : "";
+                string b = i < clipEnd.Count ? (clipEnd[i] ?? "") : "";
+                long sa = 0, sb = 0;
+                string err = null;
+                if (a.Length > 0 && !DanTime.TryParse(a, out sa)) err = "起始时间格式无效（应为 mm:ss:fff，例 00:11:635）";
+                else if (b.Length > 0 && !DanTime.TryParse(b, out sb)) err = "结束时间格式无效（应为 mm:ss:fff，例 03:32:951）";
+                else if (a.Length > 0 && b.Length > 0 && sa >= sb) err = "起始时间必须小于结束时间";
+                if (err == null) continue;
+                MessageBox.Show("第 " + (i + 1) + " 行（" + (order[i].Version ?? "") + "）：" + err + "\n时间戳请按 osu! 编辑器左下角格式填写（mm:ss:fff）。", "合成段位", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                if (i < lvOrder.Items.Count)
+                {
+                    lvOrder.Items[i].Selected = true;
+                    lvOrder.Items[i].Focused = true;
+                    lvOrder.EnsureVisible(i);
+                }
+                txtClipStart.Focus();
+                if (a.Length > 0 && !DanTime.TryParse(a, out sa)) txtClipStart.SelectAll();
+                else txtClipEnd.SelectAll();
+                return;
+            }
             DanOptions opt = new DanOptions();
             opt.Title = title;
             opt.Version = version;
@@ -2150,6 +2461,11 @@ namespace OsuFilterSync
             int multi = cboMultiBpm.SelectedIndex;
             opt.MultiBpmMode = multi == 1 ? "proportional" : (multi == 2 ? "relabel" : "strict");
             opt.Maps = new List<BeatmapInfo>(order);
+            for (int i = 0; i < order.Count; i++)
+            {
+                opt.StartTimes.Add(i < clipStart.Count ? (clipStart[i] ?? "") : "");
+                opt.EndTimes.Add(i < clipEnd.Count ? (clipEnd[i] ?? "") : "");
+            }
             Options = opt;
             DialogResult = DialogResult.OK;
         }

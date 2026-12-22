@@ -1310,6 +1310,7 @@ namespace OsuFilterSync
         {
             _lv = lv;
             _text = textProvider;
+            _tip.ShowAlways = true;
             _tip.InitialDelay = 350;
             _tip.ReshowDelay = 100;
             _tip.AutoPopDelay = 10000;
@@ -1350,6 +1351,17 @@ namespace OsuFilterSync
             if (info.iItem < 0) return false;
             row = info.iItem;
             col = info.iSubItem < 0 ? 0 : info.iSubItem;
+            if (info.iSubItem <= 0 && _lv.Columns.Count > 1)
+            {
+                // 全行选中（FullRowSelect）时 LVM_HITTEST 的 iSubItem 恒为 0，这里按列宽自行判断
+                int x0 = 0;
+                for (int c = 0; c < _lv.Columns.Count; c++)
+                {
+                    int w = _lv.Columns[c].Width;
+                    if (pt.X >= x0 && pt.X < x0 + w) { col = c; break; }
+                    x0 += w;
+                }
+            }
             return row >= 0 && col >= 0 && col < _lv.Columns.Count;
         }
 
