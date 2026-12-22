@@ -701,6 +701,7 @@ namespace OsuFilterSync
         private float scale = 1f;
         private bool building;
         private bool syncingScroll;
+        private bool inLayout;
 
         private static readonly Color ColBg = Color.FromArgb(28, 25, 44);
         private static readonly Color ColBgAlt = Color.FromArgb(24, 21, 39);
@@ -719,6 +720,7 @@ namespace OsuFilterSync
             Controls.Add(host);
             vs = new VScrollBar();
             vs.Visible = false;
+            vs.Dock = DockStyle.Right;
             vs.Width = 16;
             vs.Scroll += delegate(object s, ScrollEventArgs e)
             {
@@ -871,8 +873,6 @@ namespace OsuFilterSync
             vs.Visible = maxScroll > 0;
             if (vs.Visible)
             {
-                vs.Location = new Point(host.Width - vs.Width, 0);
-                vs.Size = new Size(vs.Width, Math.Max(10, host.Height));
                 vs.Minimum = 0;
                 vs.LargeChange = Math.Max(1, visibleRows);
                 vs.SmallChange = 1;
@@ -911,6 +911,15 @@ namespace OsuFilterSync
             base.OnResize(e);
             LayoutRows();
             Invalidate();
+        }
+
+        protected override void OnLayout(LayoutEventArgs e)
+        {
+            base.OnLayout(e);
+            if (inLayout || vs == null || host == null) return;
+            inLayout = true;
+            try { LayoutRows(); }
+            finally { inLayout = false; }
         }
 
         protected override void OnPaint(PaintEventArgs e)
