@@ -56,3 +56,7 @@
 Thumbs.db
 .DS_Store
 test_event_osu/
+
+/test_key_osu/
+/test_cn_osu/
+/test_app_*/

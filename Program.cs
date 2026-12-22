@@ -1247,6 +1247,134 @@ namespace OsuFilterSync
         }
     }
 
+    // 下拉列表项悬停提示：当项文本比下拉列表宽（被截断）时，鼠标悬停显示完整文本
+    internal sealed class ComboDropDownTip : IDisposable
+    {
+        private readonly ComboBox _combo;
+        private readonly ToolTip _tip = new ToolTip();
+        private readonly System.Windows.Forms.Timer _timer;
+        private int _lastIndex = -2;
+        private bool _disposed;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WINRECT { public int Left, Top, Right, Bottom; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct COMBOBOXINFO
+        {
+            public int cbSize;
+            public WINRECT rcItem;
+            public WINRECT rcButton;
+            public int stateButton;
+            public IntPtr hwndCombo;
+            public IntPtr hwndItem;
+            public IntPtr hwndList;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool GetComboBoxInfo(IntPtr hwndCombo, ref COMBOBOXINFO pcbi);
+        [DllImport("user32.dll")]
+        private static extern bool GetCursorPos(out Point lpPoint);
+        [DllImport("user32.dll")]
+        private static extern bool ScreenToClient(IntPtr hWnd, ref Point lpPoint);
+        [DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll")]
+        private static extern bool GetClientRect(IntPtr hWnd, out WINRECT lpRect);
+
+        private const int LB_ITEMFROMPOINT = 0x01A9;
+
+        public ComboDropDownTip(ComboBox combo)
+        {
+            _combo = combo;
+            _tip.InitialDelay = 150;
+            _tip.ReshowDelay = 100;
+            _tip.AutoPopDelay = 15000;
+            _tip.ShowAlways = true;
+            _timer = new System.Windows.Forms.Timer();
+            _timer.Interval = 120;
+            _timer.Tick += Timer_Tick;
+            _combo.DropDown += Combo_DropDown;
+            _combo.DropDownClosed += Combo_DropDownClosed;
+        }
+
+        private void Combo_DropDown(object sender, EventArgs e)
+        {
+            _lastIndex = -2;
+            HideTip();
+            _timer.Start();
+        }
+
+        private void Combo_DropDownClosed(object sender, EventArgs e)
+        {
+            _timer.Stop();
+            HideTip();
+        }
+
+        private void HideTip()
+        {
+            try { _tip.Hide(_combo); } catch { }
+            _lastIndex = -2;
+        }
+
+        private void Timer_Tick(object sender, EventArgs e)
+        {
+            if (_disposed) return;
+            if (!_combo.DroppedDown)
+            {
+                _timer.Stop();
+                HideTip();
+                return;
+            }
+            COMBOBOXINFO info = new COMBOBOXINFO();
+            info.cbSize = Marshal.SizeOf(typeof(COMBOBOXINFO));
+            if (!GetComboBoxInfo(_combo.Handle, ref info) || info.hwndList == IntPtr.Zero) return;
+            Point screen;
+            if (!GetCursorPos(out screen)) return;
+            Point pt = screen;
+            ScreenToClient(info.hwndList, ref pt);
+            IntPtr lr = SendMessage(info.hwndList, LB_ITEMFROMPOINT, IntPtr.Zero,
+                (IntPtr)(((pt.Y & 0xFFFF) << 16) | (pt.X & 0xFFFF)));
+            long v = lr.ToInt64();
+            int hit = (int)(v & 0xFFFF);
+            bool outside = ((v >> 16) & 0xFFFF) != 0;
+            if (outside || hit < 0 || hit >= _combo.Items.Count)
+            {
+                if (_lastIndex != -1) HideTip();
+                return;
+            }
+            if (hit == _lastIndex) return;
+            _lastIndex = hit;
+            string text = _combo.GetItemText(_combo.Items[hit]);
+            if (string.IsNullOrEmpty(text))
+            {
+                HideTip();
+                return;
+            }
+            WINRECT rc;
+            if (!GetClientRect(info.hwndList, out rc)) { HideTip(); return; }
+            Size sz = TextRenderer.MeasureText(text, _combo.Font, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding);
+            if (sz.Width + 6 <= rc.Right - rc.Left)
+            {
+                HideTip();
+                return;
+            }
+            Point rel = _combo.PointToClient(screen);
+            _tip.Show(text, _combo, rel.X + 16, rel.Y + 18, 12000);
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _timer.Stop();
+            _combo.DropDown -= Combo_DropDown;
+            _combo.DropDownClosed -= Combo_DropDownClosed;
+            _timer.Dispose();
+            _tip.Dispose();
+        }
+    }
+
     // =====================================================================
     // 键型多选对话框
     // =====================================================================
@@ -1518,8 +1646,13 @@ namespace OsuFilterSync
             value = 0;
             string s = (raw ?? "").Trim().ToLowerInvariant();
             if (s.Length == 0) return false;
-            if (s[0] == '<' || s[0] == '>') return false;
-            return TryParseTiered(s, out value);
+            double extra = 0;
+            if (s.StartsWith("<", StringComparison.Ordinal)) { extra = -0.05; s = s.Substring(1).Trim(); }
+            else if (s.StartsWith(">", StringComparison.Ordinal)) { extra = 0.05; s = s.Substring(1).Trim(); }
+            double v;
+            if (!TryParseTiered(s, out v)) return false;
+            value = v + extra;
+            return true;
         }
 
         public static bool TryParseLnValue(string raw, out double value)
@@ -2026,9 +2159,11 @@ namespace OsuFilterSync
     internal sealed class MainForm : Form
     {
         private TextBox txtPath, txtColl, txtSearch, txtRcSearch, txtLnSearch;
-        private Button btnBrowse, btnScan, btnAnalyze, btnSync, btnKeySelect, btnInject, btnConvert, btnSpeedBatch, btnConvertCur, btnSpeedCur, btnPack, btnDan, btnZoomOut, btnZoomIn, btnSelectAll, btnClearSel;
+        private Button btnBrowse, btnScan, btnAnalyze, btnSync, btnKeySelect, btnInject, btnConvert, btnSpeedBatch, btnConvertCur, btnSpeedCur, btnPack, btnDan, btnZoomOut, btnZoomIn, btnSelectAll, btnClearSel, btnClearCond;
         private CheckBox chkAuto, chkOnlyAnalyzed, chkGameHook;
         private ComboBox cboLnMin, cboLnMax, cboStarMin, cboStarMax;
+        private ComboBox cboKeyCount;
+        private int lastKeyCountSel;
         private ComboBox cboRcMinOp, cboRcMinVal, cboRcMaxOp, cboRcMaxVal;
         private ComboBox cboDlnMinOp, cboDlnMinVal, cboDlnMaxOp, cboDlnMaxVal;
         private NumericUpDown nudLnMin, nudLnMax, nudStarMin, nudStarMax;
@@ -2057,6 +2192,7 @@ namespace OsuFilterSync
         private bool dbCacheExists;
         private string dbCacheText = "";
         private readonly ToolTip tips = new ToolTip();
+        private readonly List<ComboDropDownTip> comboTips = new List<ComboDropDownTip>();
         private const int SimpleW = 620;
         private const int SimpleH = 200;
         [DllImport("user32.dll")] private static extern bool ReleaseCapture();
@@ -2086,6 +2222,10 @@ namespace OsuFilterSync
 
             BuildUi();
             WireEvents();
+            comboTips.Add(new ComboDropDownTip(cboRcMinVal));
+            comboTips.Add(new ComboDropDownTip(cboRcMaxVal));
+            comboTips.Add(new ComboDropDownTip(cboDlnMinVal));
+            comboTips.Add(new ComboDropDownTip(cboDlnMaxVal));
             suppressFilter = true;
             txtColl.Text = "";
             cboLnMax.SelectedIndex = 0;
@@ -2289,10 +2429,20 @@ namespace OsuFilterSync
             Controls.Add(MakeLabel("lblStarTo", "至", 239, 286, true));
             Controls.Add(cboStarMax);
             Controls.Add(nudStarMax);
-            Controls.Add(MakeLabel("lblKey", "主键型：", 410, 286, true));
-            btnKeySelect = MakeButton("btnKeySelect", "不限（点击选择键型…）", 470, 279, 270, 27);
+            Controls.Add(MakeLabel("lblKeyCount", "键数：", 392, 286, true));
+            cboKeyCount = new ComboBox();
+            cboKeyCount.Name = "cboKeyCount";
+            cboKeyCount.Location = new Point(438, 280);
+            cboKeyCount.Size = new Size(64, 23);
+            cboKeyCount.DropDownStyle = ComboBoxStyle.DropDownList;
+            cboKeyCount.Items.Add("不限");
+            for (int k = 1; k <= 10; k++) cboKeyCount.Items.Add(k + "K");
+            cboKeyCount.SelectedIndex = 0;
+            Controls.Add(cboKeyCount);
+            Controls.Add(MakeLabel("lblKey", "主键型：", 508, 286, true));
+            btnKeySelect = MakeButton("btnKeySelect", "不限（点击选择键型…）", 566, 279, 214, 27);
             Controls.Add(btnKeySelect);
-            Controls.Add(MakeGrayLabel("lblKeyHint", "多选匹配任一主键型", 752, 286));
+            Controls.Add(MakeGrayLabel("lblKeyHint", "多选匹配任一主键型", 788, 286));
 
             // 常规难度行
             Controls.Add(MakeLabel("lblRc", "常规难度(估)：", 18, 322, true));
@@ -2339,12 +2489,16 @@ namespace OsuFilterSync
             chkGameHook.Location = new Point(366, 394);
             chkGameHook.Checked = true;
             Controls.Add(chkGameHook);
+            btnClearCond = MakeButton("btnClearCond", "清空条件", 600, 388, 110, 27);
+            Controls.Add(btnClearCond);
             btnInject = MakeButton("btnInject", "注入 / 启动 osu!", 750, 388, 140, 27);
             Controls.Add(btnInject);
             tips.SetToolTip(txtRcSearch, "搜索常规难度标签（文本包含，如 delta）");
             tips.SetToolTip(txtLnSearch, "搜索 LN 难度标签（文本包含，如 LN 12）");
             tips.SetToolTip(chkGameHook, "勾选后注入 osu!，选歌列表只显示当前筛选命中的谱面。");
             tips.SetToolTip(txtSearch, "普通文字=子串匹配；也可用 osu! 风格字段：artist= creator= title= difficulty= ar= cs= od= hp= keys= stars= bpm= length= mode=（支持 >= > <= < !=；空格=同时满足；逗号=多值或范围，如 keys=4,7 / stars>5,<8；含空格的值用双引号，如 title=\"My Song\"）。");
+            tips.SetToolTip(cboKeyCount, "按键数筛选：只显示所选键数（1K–10K）的谱面。");
+            tips.SetToolTip(btnClearCond, "清空所有搜索与筛选条件（LN 占比、星数、键数、主键型、常规/LN 难度、搜索、仅看已分析）。");
 
             // 当前选中谱面行
             lblCur = MakeLabel("lblCur", "当前选中谱面：—", 18, 428, false);
@@ -2412,6 +2566,7 @@ namespace OsuFilterSync
             btnSpeedCur.Click += btnSpeedCur_Click;
             btnSelectAll.Click += btnSelectAll_Click;
             btnClearSel.Click += btnClearSel_Click;
+            btnClearCond.Click += btnClearCond_Click;
             btnZoomOut.Click += btnZoomOut_Click;
             btnZoomIn.Click += btnZoomIn_Click;
             btnSimple.Click += btnSimple_Click;
@@ -2456,6 +2611,11 @@ namespace OsuFilterSync
             cboRcMaxVal.TextChanged += OnConditionsEvent;
             cboDlnMinVal.TextChanged += OnConditionsEvent;
             cboDlnMaxVal.TextChanged += OnConditionsEvent;
+            cboRcMinVal.TextChanged += OnDifficultyTextChanged;
+            cboRcMaxVal.TextChanged += OnDifficultyTextChanged;
+            cboDlnMinVal.TextChanged += OnDifficultyTextChanged;
+            cboDlnMaxVal.TextChanged += OnDifficultyTextChanged;
+            cboKeyCount.SelectedIndexChanged += cboKeyCount_SelectedIndexChanged;
             nudLnMin.ValueChanged += OnConditionsEvent;
             nudLnMax.ValueChanged += OnConditionsEvent;
             nudStarMin.ValueChanged += OnConditionsEvent;
@@ -2555,6 +2715,8 @@ namespace OsuFilterSync
             btnConvertCur.Enabled = !busy && currentGameMap != null;
             btnSpeedCur.Enabled = !busy && currentGameMap != null;
             btnKeySelect.Enabled = !busy;
+            btnClearCond.Enabled = !busy;
+            cboKeyCount.Enabled = !busy;
             txtColl.Enabled = !busy;
             chkAuto.Enabled = !busy;
             chkGameHook.Enabled = !busy && !injecting;
@@ -2707,40 +2869,223 @@ namespace OsuFilterSync
         private void PopulateDifficultyValues()
         {
             if (allItems == null) return;
-            SortedSet<string> rc = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
-            SortedSet<string> ln = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<int, List<string>> rcByKey = new Dictionary<int, List<string>>();
+            Dictionary<int, List<string>> lnByKey = new Dictionary<int, List<string>>();
             for (int i = 0; i < allItems.Count; i++)
             {
                 BeatmapInfo b = allItems[i];
                 if (!b.Analyzed) continue;
+                int k = MapKeys(b);
+                if (k < 1 || k > 20) continue;
                 string a, c;
                 FilterHelpers.SplitEstDiff(b.EstDiff, out a, out c);
-                if (a.Length > 0) rc.Add(a);
-                if (c.Length > 0) ln.Add(c);
+                if (IsUsableDifficultyLabel(a))
+                {
+                    List<string> la;
+                    if (!rcByKey.TryGetValue(k, out la)) { la = new List<string>(); rcByKey[k] = la; }
+                    if (!la.Contains(a)) la.Add(a);
+                }
+                if (IsUsableDifficultyLabel(c))
+                {
+                    List<string> lc;
+                    if (!lnByKey.TryGetValue(k, out lc)) { lc = new List<string>(); lnByKey[k] = lc; }
+                    if (!lc.Contains(c)) lc.Add(c);
+                }
             }
+            int filterKey = SelectedKeyCount();
+            List<string> rcItems = BuildDifficultyOptionList(rcByKey, filterKey, false);
+            List<string> lnItems = BuildDifficultyOptionList(lnByKey, filterKey, true);
             bool old = suppressFilter;
             suppressFilter = true;
             try
             {
-                SetItemsKeepText(cboRcMinVal, rc);
-                SetItemsKeepText(cboRcMaxVal, rc);
-                SetItemsKeepText(cboDlnMinVal, ln);
-                SetItemsKeepText(cboDlnMaxVal, ln);
+                SetItemsKeepText(cboRcMinVal, rcItems);
+                SetItemsKeepText(cboRcMaxVal, rcItems);
+                SetItemsKeepText(cboDlnMinVal, lnItems);
+                SetItemsKeepText(cboDlnMaxVal, lnItems);
             }
             finally { suppressFilter = old; }
+            UpdateDifficultyTips();
         }
 
-        private static void SetItemsKeepText(ComboBox cbo, SortedSet<string> set)
+        private int SelectedKeyCount()
+        {
+            return cboKeyCount != null ? Math.Max(0, cboKeyCount.SelectedIndex) : 0;
+        }
+
+        private static int MapKeys(BeatmapInfo b)
+        {
+            return (int)Math.Round(b.CS, MidpointRounding.AwayFromZero);
+        }
+
+        private static int ParseDifficultyKeyPrefix(string text, out string rest)
+        {
+            rest = (text ?? "").Trim();
+            System.Text.RegularExpressions.Match m = System.Text.RegularExpressions.Regex.Match(rest, @"^\((\d+)\s*[kK]\)\s*(.*)$");
+            if (!m.Success) return 0;
+            int k;
+            if (!int.TryParse(m.Groups[1].Value, out k)) return 0;
+            rest = m.Groups[2].Value.Trim();
+            return k;
+        }
+
+        private static bool IsUsableDifficultyLabel(string s)
+        {
+            string t = (s ?? "").Trim();
+            if (t.Length == 0) return false;
+            string low = t.ToLowerInvariant();
+            return !(low.Contains("unknown") || low.Contains("unsupported") || low.Contains("invalid") || low == "none" || low == "-");
+        }
+
+        private static string FormatDifficultyOption(int keys, string label, bool withPrefix)
+        {
+            return withPrefix ? ("(" + keys.ToString(CultureInfo.InvariantCulture) + "k) " + label) : label;
+        }
+
+        private static List<string> BuildDifficultyOptionList(Dictionary<int, List<string>> byKey, int filterKey, bool ln)
+        {
+            List<string> list = new List<string>();
+            List<int> keys = new List<int>(byKey.Keys);
+            keys.Sort();
+            for (int ki = 0; ki < keys.Count; ki++)
+            {
+                int k = keys[ki];
+                if (filterKey > 0 && k != filterKey) continue;
+                List<string> labels = new List<string>(byKey[k]);
+                labels.Sort(delegate(string a, string b)
+                {
+                    double va, vb;
+                    bool oa = ln ? FilterHelpers.TryParseLnValue(a, out va) : FilterHelpers.TryParseRcValue(a, out va);
+                    bool ob = ln ? FilterHelpers.TryParseLnValue(b, out vb) : FilterHelpers.TryParseRcValue(b, out vb);
+                    if (oa && ob)
+                    {
+                        int c = va.CompareTo(vb);
+                        if (c != 0) return c;
+                    }
+                    else if (oa != ob) return oa ? -1 : 1;
+                    return string.Compare(a, b, StringComparison.OrdinalIgnoreCase);
+                });
+                bool withPrefix = filterKey == 0;
+                for (int i = 0; i < labels.Count; i++) list.Add(FormatDifficultyOption(k, labels[i], withPrefix));
+            }
+            return list;
+        }
+
+        private static void SetItemsKeepText(ComboBox cbo, List<string> items)
         {
             string text = cbo.Text;
             cbo.BeginUpdate();
             try
             {
                 cbo.Items.Clear();
-                foreach (string s in set) cbo.Items.Add(s);
+                for (int i = 0; i < items.Count; i++) cbo.Items.Add(items[i]);
             }
             finally { cbo.EndUpdate(); }
             cbo.Text = text;
+        }
+
+        private void OnDifficultyTextChanged(object sender, EventArgs e)
+        {
+            UpdateDifficultyTips();
+        }
+
+        private void UpdateDifficultyTips()
+        {
+            if (tips == null) return;
+            ComboBox[] cs = { cboRcMinVal, cboRcMaxVal, cboDlnMinVal, cboDlnMaxVal };
+            for (int i = 0; i < cs.Length; i++)
+            {
+                if (cs[i] == null) continue;
+                tips.SetToolTip(cs[i], (cs[i].Text ?? "").Trim());
+            }
+        }
+
+        private void btnClearCond_Click(object sender, EventArgs e)
+        {
+            if (busy) return;
+            suppressFilter = true;
+            try
+            {
+                cboLnMin.SelectedIndex = 0;
+                nudLnMin.Value = 0;
+                cboLnMax.SelectedIndex = 0;
+                nudLnMax.Value = 10;
+                cboStarMin.SelectedIndex = 0;
+                nudStarMin.Value = 0;
+                cboStarMax.SelectedIndex = 0;
+                nudStarMax.Value = 30;
+                cboKeyCount.SelectedIndex = 0;
+                lastKeyCountSel = 0;
+                selectedKeys.Clear();
+                UpdateKeyButton();
+                cboRcMinOp.SelectedIndex = 0;
+                cboRcMaxOp.SelectedIndex = 0;
+                cboDlnMinOp.SelectedIndex = 0;
+                cboDlnMaxOp.SelectedIndex = 0;
+                cboRcMinVal.Text = "";
+                cboRcMaxVal.Text = "";
+                cboDlnMinVal.Text = "";
+                cboDlnMaxVal.Text = "";
+                txtRcSearch.Text = "";
+                txtLnSearch.Text = "";
+                txtSearch.Text = "";
+                chkOnlyAnalyzed.Checked = false;
+                PopulateDifficultyValues();
+            }
+            finally { suppressFilter = false; }
+            ApplyFilters();
+        }
+
+        private void cboKeyCount_SelectedIndexChanged(object sender, EventArgs e)
+        {
+            if (suppressFilter || busy) return;
+            int oldK = lastKeyCountSel;
+            int newK = SelectedKeyCount();
+            if (newK == oldK) return;
+            ComboBox[] cs = { cboRcMinVal, cboRcMaxVal, cboDlnMinVal, cboDlnMaxVal };
+            bool conflict = false;
+            int conflictKey = 0;
+            for (int i = 0; i < cs.Length; i++)
+            {
+                string t = (cs[i].Text ?? "").Trim();
+                if (t.Length == 0) continue;
+                string rest;
+                int pk = ParseDifficultyKeyPrefix(t, out rest);
+                int bound = pk > 0 ? pk : oldK;
+                if (bound > 0 && newK > 0 && bound != newK)
+                {
+                    conflict = true;
+                    conflictKey = bound;
+                    break;
+                }
+            }
+            if (conflict)
+            {
+                suppressFilter = true;
+                try { cboKeyCount.SelectedIndex = oldK; }
+                finally { suppressFilter = false; }
+                MessageBox.Show(this, "当前已选择的难度属于 " + conflictKey + "K，与所选键数 " + newK + "K 不一致。\n请先清空难度条件或改回 " + conflictKey + "K。", "键数筛选", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            suppressFilter = true;
+            try
+            {
+                for (int i = 0; i < cs.Length; i++)
+                {
+                    string t = (cs[i].Text ?? "").Trim();
+                    if (t.Length == 0) continue;
+                    string rest;
+                    int pk = ParseDifficultyKeyPrefix(t, out rest);
+                    if (newK == 0 && oldK > 0 && pk == 0)
+                        cs[i].Text = "(" + oldK.ToString(CultureInfo.InvariantCulture) + "k) " + t;
+                    else if (newK > 0 && pk > 0 && pk == newK)
+                        cs[i].Text = rest;
+                }
+                lastKeyCountSel = newK;
+                PopulateDifficultyValues();
+            }
+            finally { suppressFilter = false; }
+            ApplyFilters();
         }
 
         private void UpdateSelectedLabel()
@@ -3556,6 +3901,22 @@ namespace OsuFilterSync
             x = PutCtrlH("btnSelectAll", x, 340, 52, 24, 4);
             x = PutCtrlH("btnClearSel", x, 340, 70, 24, 4);
             PutCtrl("lblSelected", x, 344, 0, 4);
+            int kcW = DPI(60), bcW = DPI(78);
+            Control kcombo = CtlByName("cboKeyCount");
+            if (kcombo != null)
+            {
+                kcombo.Location = new Point(W - DPI(10) - bcW - DPI(4) - kcW, DPI(340));
+                kcombo.Size = new Size(kcW, DPI(23));
+            }
+            Control klabel = CtlByName("lblKeyCount");
+            if (klabel != null)
+                klabel.Location = new Point(W - DPI(10) - bcW - DPI(4) - kcW - DPI(4) - klabel.Width, DPI(344));
+            Control bclear = CtlByName("btnClearCond");
+            if (bclear != null)
+            {
+                bclear.Location = new Point(W - DPI(10) - bcW, DPI(340));
+                bclear.Size = new Size(bcW, DPI(24));
+            }
 
             Control lc = CtlByName("lblCur");
             if (lc != null) { lc.Location = new Point(DPI(10), DPI(374)); lc.Size = new Size(W - DPI(10) - DPI(186), DPI(22)); }
@@ -3650,8 +4011,8 @@ namespace OsuFilterSync
             foreach (Control c in Controls) c.Visible = false;
             string[] keep = {
                 "lblDrag","chkTopMost","chkAutoHide","btnSimple",
-                "lblLn","cboLnMin","nudLnMin","lblLnPct1","lblTo1","cboLnMax","nudLnMax","lblLnPct2",
-                "lblStar","cboStarMin","nudStarMin","lblStarTo","cboStarMax","nudStarMax","lblKey","btnKeySelect",
+                "lblLn","cboLnMin","nudLnMin","lblLnPct1","lblTo1","cboLnMax","nudLnMax","lblLnPct2","lblKeyCount","cboKeyCount",
+                "lblStar","cboStarMin","nudStarMin","lblStarTo","cboStarMax","nudStarMax","lblKey","btnKeySelect","btnClearCond",
                 "lblRc","cboRcMinOp","cboRcMinVal","lblRcTo","cboRcMaxOp","cboRcMaxVal","txtRcSearch",
                 "lblDln","cboDlnMinOp","cboDlnMinVal","lblDlnTo","cboDlnMaxOp","cboDlnMaxVal","txtLnSearch",
                 "lblSearch","txtSearch","chkGameHook","lblCur","btnConvertCur","btnSpeedCur","lblSummary" };
@@ -3673,6 +4034,7 @@ namespace OsuFilterSync
             lblDrag.Location = new Point(DPI(4), DPI(4));
             chkTopMost.Location = new Point(DPI(56), DPI(5));
             SimplePlace("chkAutoHide", 112, 5, 0, 0);
+            SimplePlace("btnClearCond", 438, 3, 88, 22);
             btnSimple.Location = new Point(W - DPI(88), DPI(3));
             btnSimple.Size = new Size(DPI(84), DPI(22));
 
@@ -3687,6 +4049,8 @@ namespace OsuFilterSync
             SimplePlace("cboLnMax", x, y, 77, 0); x += 85;
             SimplePlace("nudLnMax", x, y, 50, 0); x += 56;
             SimplePlace("lblLnPct2", x, y + 2, 0, 0);
+            SimplePlace("cboKeyCount", SimpleW - 4 - 78, 24, 78, 0);
+            SimplePlace("lblKeyCount", SimpleW - 4 - 78 - 4 - 50, 26, 0, 0);
 
             // Sunny 星数 + 主键型行
             y = 48; x = 4;
@@ -4333,11 +4697,16 @@ namespace OsuFilterSync
             string rcMaxOp = GetOp(cboRcMaxOp);
             string dlnMinOp = GetOp(cboDlnMinOp);
             string dlnMaxOp = GetOp(cboDlnMaxOp);
+            string rcMinRest, rcMaxRest, dlnMinRest, dlnMaxRest;
+            int rcMinBoundKey = ParseDifficultyKeyPrefix(cboRcMinVal.Text, out rcMinRest);
+            int rcMaxBoundKey = ParseDifficultyKeyPrefix(cboRcMaxVal.Text, out rcMaxRest);
+            int dlnMinBoundKey = ParseDifficultyKeyPrefix(cboDlnMinVal.Text, out dlnMinRest);
+            int dlnMaxBoundKey = ParseDifficultyKeyPrefix(cboDlnMaxVal.Text, out dlnMaxRest);
             double rcMinNum = 0, rcMaxNum = 0, dlnMinNum = 0, dlnMaxNum = 0;
-            bool rcMinValid = rcMinOp == null || FilterHelpers.TryParseRcValue(cboRcMinVal.Text, out rcMinNum);
-            bool rcMaxValid = rcMaxOp == null || FilterHelpers.TryParseRcValue(cboRcMaxVal.Text, out rcMaxNum);
-            bool dlnMinValid = dlnMinOp == null || FilterHelpers.TryParseLnValue(cboDlnMinVal.Text, out dlnMinNum);
-            bool dlnMaxValid = dlnMaxOp == null || FilterHelpers.TryParseLnValue(cboDlnMaxVal.Text, out dlnMaxNum);
+            bool rcMinValid = rcMinOp == null || FilterHelpers.TryParseRcValue(rcMinRest, out rcMinNum);
+            bool rcMaxValid = rcMaxOp == null || FilterHelpers.TryParseRcValue(rcMaxRest, out rcMaxNum);
+            bool dlnMinValid = dlnMinOp == null || FilterHelpers.TryParseLnValue(dlnMinRest, out dlnMinNum);
+            bool dlnMaxValid = dlnMaxOp == null || FilterHelpers.TryParseLnValue(dlnMaxRest, out dlnMaxNum);
             if (rcMinOp != null && !rcMinValid) rcMinNum = 0;
             if (rcMaxOp != null && !rcMaxValid) rcMaxNum = 0;
             if (dlnMinOp != null && !dlnMinValid) dlnMinNum = 0;
@@ -4345,6 +4714,7 @@ namespace OsuFilterSync
 
             HashSet<string> keySet = new HashSet<string>(StringComparer.Ordinal);
             for (int i = 0; i < selectedKeys.Count; i++) keySet.Add(FilterHelpers.NormKey(selectedKeys[i]));
+            int keyFilterCount = SelectedKeyCount();
             bool needAnalyzed = chkOnlyAnalyzed.Checked || keySet.Count > 0 || starMinOp != null || starMaxOp != null
                 || rcMinOp != null || rcMaxOp != null || dlnMinOp != null || dlnMaxOp != null
                 || rcSearch.Length > 0 || lnSearch.Length > 0 || sq.NeedsAnalysis;
@@ -4370,6 +4740,11 @@ namespace OsuFilterSync
                 }
                 if (starMinOp != null && !FilterHelpers.MatchOpDbl(b.SunnyStar, starMinOp, starMin)) continue;
                 if (starMaxOp != null && !FilterHelpers.MatchOpDbl(b.SunnyStar, starMaxOp, starMax)) continue;
+                if (keyFilterCount > 0 && MapKeys(b) != keyFilterCount) continue;
+                if (rcMinOp != null && rcMinValid && rcMinBoundKey > 0 && MapKeys(b) != rcMinBoundKey) continue;
+                if (rcMaxOp != null && rcMaxValid && rcMaxBoundKey > 0 && MapKeys(b) != rcMaxBoundKey) continue;
+                if (dlnMinOp != null && dlnMinValid && dlnMinBoundKey > 0 && MapKeys(b) != dlnMinBoundKey) continue;
+                if (dlnMaxOp != null && dlnMaxValid && dlnMaxBoundKey > 0 && MapKeys(b) != dlnMaxBoundKey) continue;
                 if (keySet.Count > 0)
                 {
                     string dk = FilterHelpers.NormKey(FilterHelpers.DominantKeyOf(b));
@@ -4428,6 +4803,7 @@ namespace OsuFilterSync
                 string c = starMaxOp != null ? "Sunny 星数 " + starMaxOp + " " + starMax.ToString("0.00", CultureInfo.InvariantCulture) : null;
                 conds.Add(a != null && c != null ? (a + " 且 " + c) : (a ?? c));
             }
+            if (keyFilterCount > 0) conds.Add("键数 = " + keyFilterCount + "K");
             if (keySet.Count > 0) conds.Add("主键型 ∈ {" + string.Join(" / ", selectedKeys.ToArray()) + "}");
             if (rcMinOp != null || rcMaxOp != null)
             {
