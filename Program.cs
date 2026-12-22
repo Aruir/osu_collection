@@ -1057,6 +1057,109 @@ namespace OsuFilterSync
     }
 
     // =====================================================================
+    // 列表单元格截断时悬停显示完整文字
+    // =====================================================================
+    internal sealed class ListViewCellTip
+    {
+        private readonly ListView _lv;
+        private readonly ToolTip _tip = new ToolTip();
+        private readonly Func<int, int, string> _text;
+        private int _lastRow = -1, _lastCol = -1;
+        private string _lastShown;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LVHITTESTINFO
+        {
+            public Point pt;
+            public uint flags;
+            public int iItem;
+            public int iSubItem;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, ref LVHITTESTINFO lParam);
+
+        private const int LVM_HITTEST = 0x1012;
+
+        public ListViewCellTip(ListView lv, Func<int, int, string> textProvider)
+        {
+            _lv = lv;
+            _text = textProvider;
+            _tip.InitialDelay = 350;
+            _tip.ReshowDelay = 100;
+            _tip.AutoPopDelay = 10000;
+            _lv.MouseMove += Lv_MouseMove;
+            _lv.MouseLeave += delegate { HideTip(); };
+            _lv.MouseUp += delegate { HideTip(); };
+            _lv.MouseWheel += delegate { HideTip(); };
+            _lv.KeyDown += delegate { HideTip(); };
+        }
+
+        private void HideTip()
+        {
+            _tip.Hide(_lv);
+            _lastRow = -1;
+            _lastCol = -1;
+            _lastShown = null;
+        }
+
+        private string CellText(int row, int col)
+        {
+            if (_text != null) return _text(row, col);
+            if (!_lv.VirtualMode && row >= 0 && row < _lv.Items.Count)
+            {
+                ListViewItem it = _lv.Items[row];
+                if (col >= 0 && col < it.SubItems.Count) return it.SubItems[col].Text;
+            }
+            return null;
+        }
+
+        private bool HitCell(Point pt, out int row, out int col)
+        {
+            row = -1;
+            col = -1;
+            if (_lv.Items.Count == 0) return false;
+            LVHITTESTINFO info = new LVHITTESTINFO();
+            info.pt = pt;
+            SendMessage(_lv.Handle, LVM_HITTEST, IntPtr.Zero, ref info);
+            if (info.iItem < 0) return false;
+            row = info.iItem;
+            col = info.iSubItem < 0 ? 0 : info.iSubItem;
+            return row >= 0 && col >= 0 && col < _lv.Columns.Count;
+        }
+
+        private void Lv_MouseMove(object sender, MouseEventArgs e)
+        {
+            int row, col;
+            if (!HitCell(e.Location, out row, out col))
+            {
+                HideTip();
+                return;
+            }
+            if (row == _lastRow && col == _lastCol) return;
+            _lastRow = row;
+            _lastCol = col;
+            _lastShown = null;
+            string full = CellText(row, col);
+            if (string.IsNullOrEmpty(full))
+            {
+                _tip.Hide(_lv);
+                return;
+            }
+            int avail = _lv.Columns[col].Width;
+            if (col == 0 && _lv.CheckBoxes) avail -= 22;
+            Size sz = TextRenderer.MeasureText(full, _lv.Font, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.NoPadding);
+            if (sz.Width + 6 <= avail)
+            {
+                _tip.Hide(_lv);
+                return;
+            }
+            _lastShown = full;
+            _tip.Show(full, _lv, e.X + 14, e.Y + 18, 5000);
+        }
+    }
+
+    // =====================================================================
     // 键型多选对话框
     // =====================================================================
     internal sealed class KeySelectDialog : Form
@@ -2196,6 +2299,7 @@ namespace OsuFilterSync
             lst.Columns.Add("常规难度", 92);
             lst.Columns.Add("LN难度", 92);
             Controls.Add(lst);
+            new ListViewCellTip(lst, MainCellText);
 
             Label hint = MakeLabel("lblHint", "提示：条件即时筛选；勾选后「同步」「转化谱面…」「倍速谱面…」「曲包打包…」「合成段位…」只处理勾选谱面（列表上方可全选/清空）；「转化/倍速当前谱面」针对游戏当前选中谱面，新谱面自动加入并分析。\r\n自动同步与实时筛选按当前筛选结果全部生效；右上角可缩放（Ctrl+0 复位）、「置顶」保持窗口最前、「简化」一键切小窗（Esc 退出）；星数/键型/难度筛选需先点「分析当前列表（Mixed）」。", 18, 768, false);
             hint.Size = new Size(984, 46);
@@ -3617,6 +3721,7 @@ namespace OsuFilterSync
             if (string.IsNullOrEmpty(currentGameMd5))
             {
                 lblCur.Text = "当前选中谱面：—（请先注入 osu! 并进入选歌界面选择谱面）";
+                tips.SetToolTip(lblCur, lblCur.Text);
                 return;
             }
             if (currentGameMap == null) currentGameMap = FindMapByMd5(currentGameMd5);
@@ -3624,6 +3729,7 @@ namespace OsuFilterSync
                 lblCur.Text = "当前选中谱面：" + (currentGameMap.DisplayTitle ?? "") + " [" + (currentGameMap.Version ?? "") + "]";
             else
                 lblCur.Text = "当前选中谱面：MD5 " + currentGameMd5 + "（不在当前列表，请重新扫描）";
+            tips.SetToolTip(lblCur, lblCur.Text);
         }
 
         // ---------------------------- 谱面转化 ----------------------------
@@ -4294,6 +4400,29 @@ namespace OsuFilterSync
             it.Checked = sel;
             it.StateImageIndex = sel ? 1 : 0;
             e.Item = it;
+        }
+
+        private string MainCellText(int row, int col)
+        {
+            if (results == null || row < 0 || row >= results.Count) return null;
+            BeatmapInfo b = results[row];
+            switch (col)
+            {
+                case 0: return b.DisplayTitle ?? "";
+                case 1: return b.Version ?? "";
+                case 2: return b.LnPct.ToString(CultureInfo.InvariantCulture) + "%";
+                case 3: return b.Holds.ToString(CultureInfo.InvariantCulture);
+                case 4: return b.Sliders.ToString(CultureInfo.InvariantCulture);
+                case 5: return b.Total.ToString(CultureInfo.InvariantCulture);
+                case 6: return b.Analyzed ? b.SunnyStar.ToString("0.00", CultureInfo.InvariantCulture) : "-";
+                case 7: return FilterHelpers.DominantKeyOf(b);
+                case 8:
+                case 9:
+                    string rc, ln;
+                    FilterHelpers.SplitEstDiff(b.EstDiff, out rc, out ln);
+                    return col == 8 ? rc : ln;
+            }
+            return null;
         }
     }
 
