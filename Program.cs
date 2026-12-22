@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -561,30 +561,41 @@ namespace OsuFilterSync
             string why = "";
             if (!Available(out why)) throw new InvalidOperationException(why);
             int[] status = new int[todo.Count];
-            int rounds = 0;
+            int chunkSize = 1000;
+            int envChunk;
+            if (int.TryParse(Environment.GetEnvironmentVariable("OSU_FILTER_ANALYZE_CHUNK"), out envChunk) && envChunk > 0)
+                chunkSize = envChunk;
+            int runs = 0;
+            int emptyRounds = 0;
             try
             {
                 while (true)
                 {
                     List<int> pending = new List<int>();
-                    for (int i = 0; i < todo.Count; i++) if (status[i] == 0) pending.Add(i);
+                    for (int i = 0; i < todo.Count && pending.Count < chunkSize; i++)
+                        if (status[i] == 0) pending.Add(i);
                     if (pending.Count == 0) break;
-                    rounds++;
+                    runs++;
                     bool progressed;
                     try { progressed = RunBatch(todo, pending, status, o, worker); }
                     catch (Exception ex)
                     {
-                        if (rounds == 1) throw;
-                        ErrLog.Write("analyze retry failed: " + ex.Message);
+                        if (runs == 1) throw;
+                        ErrLog.Write("analyze chunk failed: " + ex.Message);
                         progressed = false;
                     }
                     bool anyPending = false;
                     for (int i = 0; i < todo.Count; i++) if (status[i] == 0) { anyPending = true; break; }
                     if (!anyPending) break;
-                    if (!progressed && rounds == 1)
+                    if (progressed)
+                    {
+                        emptyRounds = 0;
+                        continue;
+                    }
+                    emptyRounds++;
+                    if (runs == 1)
                         throw new InvalidOperationException("分析器未返回任何结果（异常退出或已崩溃）。");
-                    if (!progressed) break;
-                    if (rounds >= 3) break;
+                    if (emptyRounds >= 2) break;
                 }
                 for (int i = 0; i < todo.Count; i++)
                 {
@@ -4438,13 +4449,15 @@ namespace OsuFilterSync
 
             HashSet<string> folders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < results.Count; i++) folders.Add(results[i].Folder ?? "");
+            int analyzedCount = 0;
+            for (int i = 0; i < results.Count; i++) if (results[i].Analyzed) analyzedCount++;
             int files = lastResult != null ? lastResult.FilesTotal : 0;
             int parsed = lastResult != null ? lastResult.Parsed : 0;
             int empty = lastResult != null ? lastResult.Empty : 0;
             int failed = lastResult != null ? lastResult.Failed : 0;
             string coll = (txtColl.Text ?? "").Trim();
-            lblSummary.Text = string.Format("共 {0} 个 .osu（有效 {1}、空 {2}、失败 {3}）；仅 mania、MD5 去重；条件：{4} → 命中 {5} 个难度（{6} 个谱面集）。目标收藏夹：「{7}」。",
-                files, parsed, empty, failed, condText, results.Count, folders.Count, coll.Length > 0 ? coll : "（未填）");
+            lblSummary.Text = string.Format("共 {0} 个 .osu（有效 {1}、空 {2}、失败 {3}）；仅 mania、MD5 去重；条件：{4} → 命中 {5} 个难度（{6} 个谱面集；已分析 {7}、未分析 {8}）。目标收藏夹：「{9}」。",
+                files, parsed, empty, failed, condText, results.Count, folders.Count, analyzedCount, results.Count - analyzedCount, coll.Length > 0 ? coll : "（未填）");
 
             currentGameMap = FindMapByMd5(currentGameMd5);
             UpdateCurrentBeatmapLabel();

@@ -210,6 +210,8 @@ if (!isMainThread) {
   const nWorkers = Math.max(1, Math.min(8, Math.min(total, cpus)));
   const envTimeout = Number(process.env.OSU_FILTER_ANALYZE_MAP_TIMEOUT_MS);
   const MAP_TIMEOUT_MS = envTimeout > 0 ? envTimeout : 180000;
+  const envRecycle = Number(process.env.OSU_FILTER_ANALYZE_WORKER_RECYCLE);
+  const RECYCLE_EVERY = envRecycle > 0 ? envRecycle : 50;
   let cursor = 0;
   let done = 0;
   let lastProg = 0;
@@ -251,7 +253,7 @@ if (!isMainThread) {
   };
   const spawn = () => {
     const w = new Worker(__filename);
-    const st = { w, busy: false, path: "", started: 0, dead: false };
+    const st = { w, busy: false, path: "", started: 0, dead: false, count: 0 };
     workers.set(w, st);
     w.on("message", (msg) => {
       if (!msg || st.dead) return;
@@ -269,7 +271,17 @@ if (!isMainThread) {
       if (st.busy) {
         st.busy = false;
         done++;
+        st.count++;
         emitProgress(false);
+      }
+      if (st.count >= RECYCLE_EVERY && !finished) {
+        // 回收 worker，释放分析过程中累积的堆内存，防止大批量分析时 OOM 崩溃
+        st.dead = true;
+        workers.delete(w);
+        try { w.terminate(); } catch (e) { }
+        if (done >= total) { finish(); return; }
+        if (cursor < files.length) spawn();
+        return;
       }
       dispatch(w);
       finish();

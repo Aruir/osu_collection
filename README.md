@@ -8,6 +8,7 @@
 
 - 扫描 osu! 的 `Songs` 目录；计算每个难度的 **LN 占比**（(长条+滑条)/总物件数，四舍五入到 1%）、长条/滑条/物件数、BPM/长度等；
 - 接入 LeoBlack ManiaMapAnalyser（Mixed 算法）：显示 **Sunny 星数**、**主键型**、**常规难度 / LN 难度**；
+- 分析结果按谱面 MD5 缓存（与标题语言无关，中文/日文标题同样可分析）；底部统计行显示当前列表的「已分析 X / 未分析 Y」；
 - 多条件叠加筛选：名称/字段搜索、LN 占比区间、Sunny 星数区间、主键型（多选 OR）、常规难度区间/搜索、LN 难度区间/搜索、仅看已分析；
 - 搜索框支持 osu! 风格字段检索：`artist creator title difficulty ar cs od hp keys stars bpm length mode`（`= != > < >= <=`、空格 AND、逗号 OR、引号）；
 - **游戏内实时筛选**：通过 hook 注入 osu! stable，选歌列表只显示命中的谱面，改条件后约 1 秒自动刷新（退出/取消勾选即恢复，不修改 osu! 目录文件）；
