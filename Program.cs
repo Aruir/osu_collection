@@ -1970,7 +1970,8 @@ namespace OsuFilterSync
 
         private static string HayAll(BeatmapInfo b)
         {
-            return (b.Title ?? "") + " " + (b.TitleUnicode ?? "") + " " + (b.Artist ?? "") + " " + (b.ArtistUnicode ?? "") + " " + (b.Version ?? "") + " " + (b.Creator ?? "");
+            // 输入里的双引号会被去掉，谱面文字也要去掉才能对上
+            return Unquote((b.Title ?? "") + " " + (b.TitleUnicode ?? "") + " " + (b.Artist ?? "") + " " + (b.ArtistUnicode ?? "") + " " + (b.Version ?? "") + " " + (b.Creator ?? ""));
         }
 
         public static bool Match(Query q, BeatmapInfo b)
@@ -2046,6 +2047,7 @@ namespace OsuFilterSync
             else if (f == "creator") targets = new string[] { b.Creator ?? "" };
             else if (f == "title") targets = new string[] { b.Title ?? "", b.TitleUnicode ?? "" };
             else targets = new string[] { b.Version ?? "" };
+            for (int i = 0; i < targets.Length; i++) targets[i] = Unquote(targets[i]);
             if (c.Op == "=")
             {
                 for (int i = 0; i < c.Values.Count; i++)
