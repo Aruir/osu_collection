@@ -1848,7 +1848,6 @@ namespace OsuFilterSync
         internal sealed class Query
         {
             public string Raw = "";
-            public bool HasFields;
             public bool NeedsAnalysis;
             public List<Cond> Conds = new List<Cond>();
         }
@@ -1955,7 +1954,6 @@ namespace OsuFilterSync
                 Cond c;
                 if (TryField(tokens[i], out c))
                 {
-                    q.HasFields = true;
                     if (c.Field == "stars") q.NeedsAnalysis = true;
                     q.Conds.Add(c);
                 }
@@ -1978,11 +1976,6 @@ namespace OsuFilterSync
         public static bool Match(Query q, BeatmapInfo b)
         {
             if (q == null || q.Raw.Length == 0) return true;
-            if (!q.HasFields)
-            {
-                string oldHay = (b.DisplayTitle ?? "") + " " + (b.Version ?? "") + " " + (b.Creator ?? "");
-                return oldHay.IndexOf(q.Raw, StringComparison.OrdinalIgnoreCase) >= 0;
-            }
             string hay = HayAll(b);
             for (int i = 0; i < q.Conds.Count; i++)
             {
